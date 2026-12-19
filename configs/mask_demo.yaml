@@ -1,0 +1,3 @@
+# Color-prompt target-masking demo. The scene is the env.yaml default (12 cubes, 2 per color); nothing to override.
+#   .venv/bin/python scripts/mask_demo.py --color red
+base: env.yaml

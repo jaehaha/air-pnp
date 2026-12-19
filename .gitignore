@@ -1,0 +1,15 @@
+.venv/
+checkpoints/
+data/
+outputs/
+__pycache__/
+*.pyc
+third_party/
+private/
+server/
+.env
+MUJOCO_LOG.TXT
+*.mp4
+*.log
+policy/runs/
+train_monitor/

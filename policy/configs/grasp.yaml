@@ -1,0 +1,66 @@
+# ACT-grasp (flow.md step 3). Paths are relative to the repo root.
+dataset: data/act_grasp             # LeRobot v0.5.1 dataset root (test set: data/act_grasp_test)
+output_dir: checkpoints/act/grasp   # final pretrained_model dir; main/policies.py GRASP_CKPT loads it
+run_dir: checkpoints/act/runs/grasp # step checkpoints (NNNNNN/pretrained_model), last/training_state.pt, train_log.jsonl
+video_backend: torchcodec           # or pyav (slower, see policy/README.md)
+
+# inputs: observation.images.{overview,wrist,overview_mask,wrist_mask} + observation.state(6) -> action(6)
+image_hw: [480, 640]                # = recorded size (model.md: no resize); masks thresholded > 127, kept 3-channel
+color_jitter:                       # RGB only, never masks; per sample, train only
+  p: 0.8
+  brightness: 0.15
+  contrast: 0.15
+  saturation: 0.15
+  hue: 0.0                          # model.md: brightness/contrast/saturation only
+mask_noise:                         # masks only, train only, per sample (HSV-mask errors at run time)
+  p: 0.5
+  max_morph_px: 3                   # dilate (+) or erode (-) by up to 3 px
+  max_shift_px: 2                   # shift x/y by up to 2 px
+
+act:
+  chunk_size: 60                    # 2.0 s at 30 fps
+  n_action_steps: 30                # replan every 1 s (<= chunk_size)
+  temporal_ensemble_coeff: null     # set 0.01 with n_action_steps: 1 for temporal ensembling
+  vision_backbone: resnet18
+  pretrained_backbone_weights: ResNet18_Weights.IMAGENET1K_V1   # offline via TORCH_HOME=checkpoints/torch_home
+  dim_model: 512
+  n_heads: 8
+  dim_feedforward: 3200
+  n_encoder_layers: 4
+  n_decoder_layers: 1
+  use_vae: true
+  latent_dim: 32
+  kl_weight: 10.0
+  dropout: 0.1
+
+batch_size: 8                       # 480x640 fp32: ~0.7 GB + ~1.0 GB/sample -> 8.8 GB peak (max ~12 on a free 16 GB GPU)
+lr: 1.0e-4                          # transformer, heads
+lr_backbone: 1.0e-5                 # ResNet18
+weight_decay: 1.0e-4
+grad_clip_norm: 10.0
+amp: false                          # bf16 autocast; saves little memory here (b4: 4.60 vs 4.75 GB), so fp32
+steps: 100000                       # ~0.26 s/step at b8 -> ~7.5 h; 800k samples = ~13 epochs of ~60k train frames (fix in model.md)
+num_workers: 8
+prefetch_factor: 2                  # batches prefetched per train worker (RAM ~ workers x prefetch x batch x image size)
+val_num_workers: 2                  # val loader: own workers, not persistent (exit after each val pass)
+seed: 0
+
+val_fraction: 0.05                  # of successful episodes (500 -> 25), at least val_min
+val_min: 1
+val_seed: 0
+val_every: 2500                     # full val pass (25 eps) est. <1 min -> ~5% overhead
+val_full: true                      # deterministic pass over ALL val frames in dataset order (false: val_batches random batches)
+val_batches: 20                     # only used when val_full: false
+keep_best: true                     # lowest val_l1 -> output_dir/best/ (pretrained_model layout); output_dir/ = last step
+log_every: 100
+save_every: 10000                   # ~200 MB per saved pretrained_model
+
+# chunk-seam loss (user idea): loss += weight * mean over valid pairs of |chunk(t)[k-1] - chunk(t+k)[0]|, normalized
+# action space, both chunks predicted with VAE latent 0 (= deployment). weight 0 = off (training identical to before).
+seam_loss:
+  weight: 0.0
+  ks: [10, 15, 20, 30]             # k per training sample from this set; runtime cross-fade re-plans every 10-20 steps; 30 = the plain queue
+  norm: l1                          # l1 | l2 (mean over the 6 action dims)
+  same_time: false                  # true: compare chunk(t)[k] (same time step) instead of chunk(t)[k-1]
+  detach_prev: false                # true: stop-grad on chunk(t) (only the new chunk moves to meet the old one)
+  val: true                         # log val_seam / val_seam_k<k> at every val (also at weight 0, for baselines)

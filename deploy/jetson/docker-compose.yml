@@ -1,0 +1,56 @@
+# Jetson Orin Nano. From the repo root:
+#   cp deploy/jetson/.env.example deploy/jetson/.env   (HF_TOKEN=...)
+#   docker compose -f deploy/jetson/docker-compose.yml build
+#   docker compose -f deploy/jetson/docker-compose.yml run --rm sim              # simulation, web viewer :8080
+#   docker compose -f deploy/jetson/docker-compose.yml run --rm real             # real OMX (asks before moving)
+#   docker compose -f deploy/jetson/docker-compose.yml run --rm real --dry-run   # torque off, commands printed
+x-common: &common
+  image: air-pnp-jetson:latest
+  build:
+    context: ../..
+    dockerfile: deploy/jetson/Dockerfile
+  runtime: nvidia
+  network_mode: host                 # web viewer binds 127.0.0.1:8080 of the Jetson (ssh -L 8080:localhost:8080)
+  stdin_open: true
+  tty: true
+  env_file:                          # HF_TOKEN (never baked into the image)
+    - path: .env
+      required: false
+  environment:
+    NVIDIA_VISIBLE_DEVICES: all
+    NVIDIA_DRIVER_CAPABILITIES: all
+  volumes:
+    - ckpt:/app/checkpoints          # checkpoints/act (downloaded once) + torch_home
+    - hf-cache:/cache/huggingface    # HF cache + LeRobot calibration (~/.cache/huggingface/lerobot/calibration)
+    - ../../configs/real.yaml:/app/configs/real.yaml   # edit on the host, used without a rebuild
+    - ../../outputs:/app/outputs     # videos, logs, real_check images
+
+services:
+  sim:                               # args after the service name are added: run --rm sim --seed 120903
+    <<: *common
+    entrypoint: ["/app/deploy/jetson/entrypoint.sh", "--web", "--no-viewer"]
+    command: []
+
+  real:                              # run --rm real --dry-run  (args are added after --real)
+    <<: *common
+    entrypoint: ["/app/deploy/jetson/entrypoint.sh", "--real"]
+    command: []
+    devices:
+      - "${OMX_PORT:-/dev/ttyACM0}:${OMX_PORT:-/dev/ttyACM0}"
+      - "${OVERVIEW_CAM:-/dev/video0}:${OVERVIEW_CAM:-/dev/video0}"
+      - "${WRIST_CAM:-/dev/video2}:${WRIST_CAM:-/dev/video2}"
+    group_add: [dialout, video]
+
+  check:                             # python -m framework.real_check ... (torque off)
+    <<: *common
+    entrypoint: ["python3", "-m", "framework.real_check"]
+    command: ["--help"]
+    devices:
+      - "${OMX_PORT:-/dev/ttyACM0}:${OMX_PORT:-/dev/ttyACM0}"
+      - "${OVERVIEW_CAM:-/dev/video0}:${OVERVIEW_CAM:-/dev/video0}"
+      - "${WRIST_CAM:-/dev/video2}:${WRIST_CAM:-/dev/video2}"
+    group_add: [dialout, video]
+
+volumes:
+  ckpt:
+  hf-cache:

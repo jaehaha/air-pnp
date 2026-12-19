@@ -1,0 +1,257 @@
+{
+ "robot": "omx",
+ "arm_joints": [
+  "joint1",
+  "joint2",
+  "joint3",
+  "joint4",
+  "joint5"
+ ],
+ "joint_range": [
+  [
+   -3.141592653589793,
+   3.141592653589793
+  ],
+  [
+   -1.868,
+   1.658
+  ],
+  [
+   -1.571,
+   1.676
+  ],
+  [
+   -1.7,
+   1.7
+  ],
+  [
+   -3.141592653589793,
+   3.141592653589793
+  ]
+ ],
+ "base_pos": [
+  0.0,
+  0.0,
+  0.0
+ ],
+ "base_yaw": 0.0,
+ "approach_axis": [
+  1.0,
+  0.0,
+  0.0
+ ],
+ "closing_axis": [
+  0.0,
+  1.0,
+  0.0
+ ],
+ "bodies": [
+  {
+   "name": "link0",
+   "parent": -1,
+   "pos": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "joints": []
+  },
+  {
+   "name": "link1",
+   "parent": 0,
+   "pos": [
+    -0.01125,
+    0.0,
+    0.034
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "joints": [
+    {
+     "name": "joint1",
+     "index": 0,
+     "pos": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      0.0,
+      1.0
+     ],
+     "qpos0": 0.0
+    }
+   ]
+  },
+  {
+   "name": "link2",
+   "parent": 1,
+   "pos": [
+    0.0,
+    0.0,
+    0.0635
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "joints": [
+    {
+     "name": "joint2",
+     "index": 1,
+     "pos": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      1.0,
+      0.0
+     ],
+     "qpos0": 0.0
+    }
+   ]
+  },
+  {
+   "name": "link3",
+   "parent": 2,
+   "pos": [
+    0.0415,
+    0.0,
+    0.11315
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "joints": [
+    {
+     "name": "joint3",
+     "index": 2,
+     "pos": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      1.0,
+      0.0
+     ],
+     "qpos0": 0.0
+    }
+   ]
+  },
+  {
+   "name": "link4",
+   "parent": 3,
+   "pos": [
+    0.162,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "joints": [
+    {
+     "name": "joint4",
+     "index": 3,
+     "pos": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      0.0,
+      1.0,
+      0.0
+     ],
+     "qpos0": 0.0
+    }
+   ]
+  },
+  {
+   "name": "link5",
+   "parent": 4,
+   "pos": [
+    0.0287,
+    0.0,
+    0.0
+   ],
+   "quat": [
+    1.0,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "joints": [
+    {
+     "name": "joint5",
+     "index": 4,
+     "pos": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "axis": [
+      1.0,
+      0.0,
+      0.0
+     ],
+     "qpos0": 0.0
+    }
+   ]
+  }
+ ],
+ "site": {
+  "name": "tcp",
+  "body": 5,
+  "pos": [
+   0.078,
+   -0.0016,
+   0.0
+  ],
+  "quat": [
+   1.0,
+   0.0,
+   0.0,
+   0.0
+  ]
+ },
+ "wrist_cam": {
+  "body": 5,
+  "pos": [
+   0.045,
+   0.0,
+   0.072
+  ],
+  "quat": [
+   0.6464073420434455,
+   0.2866313802644923,
+   -0.2866313802644923,
+   -0.6464073420434455
+  ],
+  "fovy": 85.0
+ },
+ "note": "exported by python -m framework.real.kinematics --export from the MuJoCo model (sim/scene.py); world frame = sim world (table top z = 0, robot base at robot.base_pos). Re-export after changing the robot model, robot.base_pos / base_yaw_deg or robot.wrist_cam."
+}

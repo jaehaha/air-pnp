@@ -1,0 +1,22 @@
+# Used by BuildKit for deploy/jetson/Dockerfile (context = repo root). Allow-list: only what the image needs.
+*
+!sim/
+!main/
+!framework/
+!perception/
+!planning/
+!configs/
+!run_framework.sh
+!deploy/jetson/entrypoint.sh
+# never, even inside allowed folders
+**/__pycache__
+**/*.pyc
+**/.git
+third_party/
+private/
+data/
+outputs/
+checkpoints/
+server/
+policy/
+**/.env

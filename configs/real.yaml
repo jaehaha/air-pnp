@@ -1,0 +1,59 @@
+# 실물 OMX 설정 (./run_framework.sh --real). framework/real/config.py가 읽고 검사함.
+# 단위: 관절 rad, 길이 m, 전류 mA. "REQUIRED" = 실물(omx) 모드에서 null이면 시작 시 에러.
+# "TODO" = 안전한 기본값이 있지만 실측해서 바꿔야 하는 값.
+# 좌표계(world) = 시뮬 world: 테이블 윗면 z = 0, 로봇 베이스 중심이 원점(robot.base_pos = 0), x = 로봇 정면, z = 위.
+
+hardware:
+  port: /dev/ttyACM0             # REQUIRED: OMX U2D2 / OpenRB 시리얼 포트 (docker-compose devices와 같게)
+  robot_id: omx_follower         # LeRobot 캘리브레이션 파일 이름 (~/.cache/huggingface/lerobot/calibration/robots/omx_follower/<id>.json)
+  allow_factory_calibration: false   # true: 캘리브레이션 파일이 모터와 다르면 LeRobot OMX 공장 기본값(homing 0, range 0..4095)을 모터에 씀
+  current_unit_mA: 1.0           # Present_Current 1 단위 = mA (XL330: 1 mA)
+  torque_off_on_exit: false      # false(권장): 종료 시 현재 자세를 토크로 유지. true: 토크 끔(팔이 처짐 — 홈 자세에서만 권장)
+
+cameras:                         # LeRobot OpenCVCamera. 크기는 calibration과 같아야 함
+  overview: {index_or_path: 0, width: 640, height: 480, fps: 30, fourcc: MJPG}   # TODO: 실제 /dev/video 번호
+  wrist:    {index_or_path: 2, width: 640, height: 480, fps: 30, fourcc: MJPG}   # TODO
+
+joints:
+  # LeRobot omx_follower 값(use_degrees: 팔 = deg, 그리퍼 = 0..100) <-> 시뮬 관절(rad, 그리퍼 1.0 열림 .. 0.0 닫힘)
+  #   q_sim = sign * deg2rad(deg) + offset
+  # 확인: python -m framework.real_check --motors 로 팔을 시뮬 home [0, -1.0, 0.6, 1.2, 0] 자세로 두고 값 비교.
+  names: [shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll]
+  sign:   [1, 1, 1, 1, 1]        # TODO: 실측 (시뮬 MJCF 축 방향과 모터 방향이 반대인 관절은 -1)
+  offset: [0.0, 0.0, 0.0, 0.0, 0.0]   # TODO: 실측 [rad]
+  # 그리퍼: LeRobot 0..100 값에서 시뮬 열림(1.0) / 닫힘(0.0)에 해당하는 값. 둘 다 REQUIRED.
+  # 시뮬 손가락 간격과 맞춰야 함: 1.0 = 완전 열림, 0.5 = 손끝 간격 ~6 cm(접근 자세), 0.0 = 완전 닫힘.
+  gripper_open_pct: null         # REQUIRED
+  gripper_closed_pct: null       # REQUIRED
+
+safety:
+  # 관절 한계 [rad] (시뮬 모델 한계와 겹치는 부분만 사용). TODO: 실물 케이블/충돌 여유를 보고 좁히기
+  joint_min: [-2.6, -1.8, -1.5, -1.7, -2.8]
+  joint_max: [ 2.6,  1.6,  1.6,  1.7,  2.8]
+  max_joint_vel: 1.5             # 스텝당 관절 변화 한계 = max_joint_vel * (1 / control_hz) [rad/s]
+  max_gripper_rate: 4.0          # 그리퍼(시뮬 단위 0..1) 초당 변화 한계
+  max_track_err: 0.35            # 명령과 측정이 이만큼 [rad] 벌어지면 명령 기준을 측정값으로 다시 맞춤(경고)
+  tcp_z_min: 0.003               # 명령 자세의 TCP가 테이블(z=0) + 이 값보다 낮으면 그 스텝은 정지(유지)
+  home_speed: 0.4                # 시작 / 새 장면 / 종료 때 홈으로 가는 속도 [rad/s]
+
+grasp:                           # 실물 그리퍼 잡음 판정 (env.grasp_check; 시뮬 판정과 같은 의미)
+  closure_max: 0.90              # 닫힘 정도(0 열림 .. 1 닫힘)가 이보다 작아야(큐브에 막혀 멈춤)
+  current_min_mA: null           # REQUIRED: 큐브를 쥐었을 때 그리퍼 전류 하한 [mA] (빈손 닫힘 전류보다 충분히 크게)
+
+calibration:
+  overview:                      # 고정 카메라. python -m framework.real_check --calib-intrinsics / --calib-extrinsics
+    size: [640, 480]             # 아래 K를 잰 해상도
+    K: null                      # REQUIRED: [fx, fy, cx, cy]
+    dist: [0, 0, 0, 0, 0]        # 왜곡 계수 (k1 k2 p1 p2 k3); 0이 아니면 프레임을 undistort 함
+    T_world_cam: null            # REQUIRED: 4x4 world->camera (OpenCV: x 오른쪽, y 아래, z 앞)
+  wrist:                         # 손목 카메라. null = 시뮬 모델 값(configs/omx_kinematics.json의 위치 / fovy)
+    size: [640, 480]
+    K: null                      # TODO: 실측 [fx, fy, cx, cy] (null = 시뮬 fovy 85°)
+    dist: [0, 0, 0, 0, 0]
+    T_tcp_cam: null              # TODO: 손-눈 보정 4x4 (TCP 프레임 -> 카메라 OpenCV 프레임); null = 시뮬 장착 위치
+
+kinematics: configs/omx_kinematics.json   # MuJoCo 없이 쓰는 FK/IK 체인 (python -m framework.real.kinematics --export)
+
+env:                             # configs/env.yaml 위에 덮어씀 (같은 키). 실물 조명에 맞춘 HSV 등
+  perception: {}                 # TODO: 예) perception: {hsv: {red: [[[0, 120, 70], [8, 255, 255]]]}, bowl_hsv: [[[11, 150, 25], [18, 185, 170]]]}
+                                 #   python -m framework.real_check --hsv 로 마스크 미리보기 저장해서 조정
