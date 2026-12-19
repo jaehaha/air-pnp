@@ -7,9 +7,9 @@
 git clone https://github.com/jaehaha/air-pnp.git
 cd air-pnp
 
-# 2. .env 에 HF_TOKEN (체크포인트 비공개 저장소 읽기 토큰) + 체크포인트 저장소 이름
+# 2. (선택) .env: 장치 경로를 바꾸거나 다른/비공개 체크포인트 저장소를 쓸 때만
+#    기본 체크포인트는 공개 저장소 realwogus/air-pnp-act 라서 토큰 없이 받습니다
 cp deploy/jetson/.env.example deploy/jetson/.env
-nano deploy/jetson/.env          # HF_TOKEN=..., HF_CKPT_REPO=<hf-user>/<repo>
 
 # 3. 이미지 빌드 (Jetson에서, 처음 한 번; 수십 분)
 docker compose -f deploy/jetson/docker-compose.yml build
@@ -24,7 +24,7 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm real             # �
 ```
 
 처음 실행할 때 `entrypoint.sh`가 체크포인트 4개(grasp_v3, place_v2, mv-to-cube_v2, mv-to-bowl)를
-`HF_CKPT_REPO`에서 `checkpoints/act`(도커 볼륨 `ckpt`)로 받습니다. 다음부터는 받지 않습니다.
+`HF_CKPT_REPO`(기본 공개 저장소 `realwogus/air-pnp-act`)에서 `checkpoints/act`(도커 볼륨 `ckpt`)로 받습니다. 다음부터는 받지 않습니다.
 ACT 백본(ResNet18) 가중치도 처음 한 번 `checkpoints/torch_home`에 받습니다(인터넷 필요).
 `HF_TOKEN`은 실행할 때 환경변수로만 쓰이고 이미지나 볼륨에 저장되지 않습니다.
 

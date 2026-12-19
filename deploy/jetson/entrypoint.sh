@@ -4,7 +4,7 @@
 # HF_TOKEN comes from the environment (docker compose: .env) and is never written into the image or the volume.
 set -euo pipefail
 cd /app
-REPO="${HF_CKPT_REPO:-}"            # <hf-user>/<repo> with grasp_v3/ place_v2/ mv-to-cube_v2/ mv-to-bowl/ (set in .env)
+REPO="${HF_CKPT_REPO:-realwogus/air-pnp-act}"            # <hf-user>/<repo> with grasp_v3/ place_v2/ mv-to-cube_v2/ mv-to-bowl/ (set in .env)
 NEED=(grasp_v3 place_v2 mv-to-cube_v2 mv-to-bowl)
 missing=()
 for d in "${NEED[@]}"; do
@@ -19,8 +19,7 @@ if [ "${#missing[@]}" -gt 0 ]; then
     exit 1
   fi
   if [ -z "${HF_TOKEN:-}" ]; then
-    echo "[entrypoint] HF_TOKEN 이 없어요. deploy/jetson/.env 에 HF_TOKEN=... 을 넣으세요 (비공개 저장소)." >&2
-    exit 1
+    unset HF_TOKEN                   # public repo: no token needed (set HF_TOKEN in .env only for a private repo)
   fi
   mkdir -p checkpoints/act
   includes=()
