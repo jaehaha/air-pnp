@@ -5,10 +5,8 @@
 #   docker compose -f deploy/jetson/docker-compose.yml run --rm real             # real OMX (asks before moving)
 #   docker compose -f deploy/jetson/docker-compose.yml run --rm real --dry-run   # torque off, commands printed
 x-common: &common
-  image: air-pnp-jetson:latest
-  build:
-    context: ../..
-    dockerfile: deploy/jetson/Dockerfile
+  image: air-pnp-jetson:latest       # one image; only `sim` builds it (3 parallel builds crash BuildKit on the Jetson)
+  pull_policy: never
   runtime: nvidia
   network_mode: host                 # web viewer binds 127.0.0.1:8080 of the Jetson (ssh -L 8080:localhost:8080)
   stdin_open: true
@@ -28,6 +26,9 @@ x-common: &common
 services:
   sim:                               # args after the service name are added: run --rm sim --seed 120903
     <<: *common
+    build:
+      context: ../..
+      dockerfile: deploy/jetson/Dockerfile
     entrypoint: ["/app/deploy/jetson/entrypoint.sh", "--web", "--no-viewer"]
     command: []
 
