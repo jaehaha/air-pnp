@@ -4,7 +4,8 @@ Each job is one child in its own process group: merged stdout/stderr ring buffer
 (localhost:N in its output), its stdin for REPL commands, live_mask '[stats] {json}' lines parsed into Job.stats.
 stop(): 'q' on stdin when a REPL sits at its prompt, else SIGINT -> SIGTERM -> SIGKILL to the group.
 Devices: /dev/video* (+ /sys names) and serial ports, with the processes that hold them (never killed).
-build(kind, options): validated argv for sim / mask / check / real (the real robot only with --dry-run)."""
+build(kind, options): validated argv for sim / mask / check / real (--dry-run) / real_run (the real robot: only the
+TUI offers it, behind a typed 'yes'; stop = SIGINT first, see Job.interrupt / Job._stop_real_run)."""
 from __future__ import annotations
 
 import collections
@@ -48,7 +49,7 @@ class Job:
         self.stats, self.stats_t = None, 0.0             # last live_mask '[stats] {json}' (not kept in the log)
         self.log = collections.deque(maxlen=LOG_LINES)
         self.port, self.started, self.ended, self.rc, self.meta = None, None, None, None, {}
-        self.partial = ""                                # unterminated last output (an input prompt)
+        self.partial, self._buf = "", b""                # unterminated last output (an input prompt)
         self.lock = threading.Lock()
 
     @property
@@ -70,18 +71,19 @@ class Job:
             threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
 
     def _pump(self, proc):
-        buf = b""
+        self._buf = b""                                  # unterminated output; send() drops an answered prompt
         while True:
             chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
             if not chunk:
                 break
-            buf += chunk
-            *lines, buf = re.split(rb"\r\n|\n|\r", buf)
+            with self.lock:
+                self._buf += chunk
+                *lines, self._buf = re.split(rb"\r\n|\n|\r", self._buf)
+                self.partial = self._buf.decode("utf-8", "replace")
             for ln in lines:
                 self._line(ln.decode("utf-8", "replace"))
-            self.partial = buf.decode("utf-8", "replace")
-        if buf:
-            self._line(buf.decode("utf-8", "replace"))
+        if self._buf:
+            self._line(self._buf.decode("utf-8", "replace"))
         rc = proc.wait()
         with self.lock:
             if proc is self.proc:
@@ -104,10 +106,49 @@ class Job:
     def send(self, text: str):
         if not self.running:
             raise RuntimeError(f"{self.name}: 실행 중이 아님")
-        self.log.append(f"{self.partial}{text}" if self.partial else f"> {text}")
-        self.partial = ""
+        with self.lock:                                  # the prompt + answer become one log line
+            self.log.append(f"{self.partial}{text}" if self.partial else f"> {text}")
+            self.partial, self._buf = "", b""
         self.proc.stdin.write((text + "\n").encode())
         self.proc.stdin.flush()
+
+    def interrupt(self) -> bool:
+        """Emergency stop: SIGINT to the group now, nothing else (the real run holds its pose on Ctrl-C and then
+        asks whether to go home; a second interrupt skips that and exits holding the pose)."""
+        p = self.proc
+        if p is None or p.poll() is not None:
+            return False
+        try:
+            os.killpg(p.pid, signal.SIGINT)
+        except ProcessLookupError:
+            return False
+        self.log.append("[tui] 정지: SIGINT 보냄 (Ctrl-C와 같음)")
+        return True
+
+    def _stop_real_run(self):
+        """Unattended stop of the real run (TUI quit / SSH drop): SIGINT first (hold the pose), answer 'n' to
+        "go home?" (never move without a person watching), then escalate."""
+        p = self.proc
+        self.interrupt()
+        end = time.time() + 10
+        while time.time() < end and p.poll() is None and not self.partial.rstrip().endswith("[Y/n]"):
+            time.sleep(0.1)
+        if p.poll() is None and self.partial.rstrip().endswith("[Y/n]"):
+            try:
+                self.send("n")
+            except (OSError, RuntimeError):
+                pass
+        for sig, wait in ((None, 20.0), (signal.SIGINT, 5.0), (signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)):
+            if sig is not None:
+                try:
+                    os.killpg(p.pid, sig)
+                except ProcessLookupError:
+                    return
+            try:
+                p.wait(wait)
+                return
+            except subprocess.TimeoutExpired:
+                continue
 
     def stop(self, grace: float = 4.0):
         """Interactive tools (play REPL): 'q' on stdin first (clean exit: the real robot asks/goes home, saves logs);
@@ -115,6 +156,8 @@ class Job:
         p = self.proc
         if p is None or p.poll() is not None:
             return
+        if self.kind == "real_run":
+            return self._stop_real_run()
         if self.kind in QUIT_FIRST and self.partial.rstrip().endswith(">"):     # idle at "색/명령> "
             try:
                 self.send("q")
@@ -291,11 +334,16 @@ def build(kind: str, o: dict, jobs=(), reserved=()) -> tuple[list[str], dict, di
         if act in ("hsv", "projection") and str(o.get("image", "")).strip():
             cmd += ["--image", _path(o["image"], "image")]
         return cmd, {"action": act}, {}
-    if kind == "real":
+    if kind in ("real", "real_run"):
         backend = o.get("backend", "omx")
         if backend not in BACKENDS:
             raise ValueError(f"backend: {backend}")
-        cmd = ["./run_framework.sh", "--real", "--dry-run", "--backend", backend, "--no-viewer"]  # never without --dry-run
+        if kind == "real":                                 # the web launcher / TUI dry run: never without --dry-run
+            cmd = ["./run_framework.sh", "--real", "--dry-run", "--backend", backend, "--no-viewer"]
+        else:
+            # the real run: TUI only, after its 'yes' modal. Never --yes: the "move home?" question stays a second,
+            # separate confirmation, answered on the TUI input line (--confirm-stdin)
+            cmd = ["./run_framework.sh", "--real", "--confirm-stdin", "--backend", backend, "--no-viewer"]
         if backend == "fake":
             cmd += ["--fake-frames", _path(o.get("frames", ""), "fake frames (.npz)")]
         if str(o.get("seed", "")).strip():

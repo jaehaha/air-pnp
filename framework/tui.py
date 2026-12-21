@@ -3,12 +3,15 @@
     ./tui.sh                  (or python -m framework.tui)
     Jetson: docker compose -f deploy/jetson/docker-compose.yml run --rm tui
 
-Left: jobs (simulation, camera masking, real_check x4, real robot --dry-run) with state / PID / exit code.
+Left: jobs (simulation, camera masking, real_check x4, real robot --dry-run, real robot) with state / PID / exit code.
 Right: the selected job's live log; masking shows live text statistics (blobs per color, centers, pixel counts, fps).
-Bottom: messages and the command line (color commands go to the sim / real-dry-run stdin).
+Bottom: messages and the command line (color commands and y/n answers go to the sim / real stdin).
 Keys: Up/Down select · Enter start (option form) · s stop · i type a command · d devices · ? help · q quit.
-Quitting (q, Ctrl-C, closed SSH session = SIGHUP) stops every process this TUI started. To keep jobs running
-across SSH drops, run the TUI inside tmux. The real robot is never started from here (only --dry-run)."""
+Real robot: start only after typing 'yes' in a modal; the program then asks again before moving home (answer with
+i). While it runs, Space (anywhere) or s sends SIGINT at once = Ctrl-C: the arm holds its pose, then it asks
+whether to go home; a second Space exits holding the pose.
+Quitting (q, Ctrl-C, closed SSH session = SIGHUP) stops every process this TUI started (the real run: SIGINT first,
+"go home?" answered n). To keep jobs running across SSH drops, run the TUI inside tmux."""
 from __future__ import annotations
 
 import os
@@ -29,14 +32,15 @@ except ImportError:                                        # python built withou
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-Z0-9]|\x1b[=>]")
 SSH_HINT = "<user>@<jetson>"
-REAL_INFO = ("실물 실제 구동은 여기서 시작하지 않아요 (안전). 로봇 옆에서 다른 터미널로:",
-             "  ./run_framework.sh --real",
-             "  Jetson: docker compose -f deploy/jetson/docker-compose.yml run --rm real",
-             "홈 자세로 가기 전에 확인을 묻고, Ctrl-C면 현재 자세를 유지해요.",
-             "먼저 '실물 dry-run'으로 명령을 확인하고, 이 TUI의 카메라 작업은 중지하세요",
-             "(같은 카메라를 동시에 열 수 없어요).")
+REAL_INFO = ("실물 구동: 로봇이 실제로 움직여요. 먼저 '실물 dry-run'으로 확인하세요.",
+             "시작: Enter → 옵션 → 'yes' 입력 → 프로그램이 홈 이동을 한 번 더 물어요 (i 누르고 y).",
+             "정지: Space (어느 화면에서나) 또는 s = Ctrl-C → 현재 자세 유지 후 '홈 복귀?' 질문",
+             "      (i 로 y/n). Space를 한 번 더 누르면 홈 복귀 없이 자세를 유지하고 끝나요.",
+             "이 TUI의 카메라 작업(마스킹·점검)은 먼저 중지하세요 (같은 카메라를 동시에 못 열어요).")
+YES_PROMPT = ("로봇 주변을 비우고 정지 준비가 됐나요?", "진행하려면 yes 입력 (그 외는 취소)")
 HELP = ("↑/↓ 작업 선택        Enter 시작 (옵션 폼)     s 중지",
-        "i 명령 입력 (시뮬/실물 dry-run: 빨강, r, q …)",
+        "i 명령 입력 (시뮬/실물: 빨강, r, q, 확인 질문엔 y/n)",
+        "Space 실물 구동 비상 정지 (SIGINT, 어느 화면에서나)",
         "d 장치 목록 (카메라·시리얼, 사용 중인 PID)",
         "PgUp/PgDn 로그 스크롤 (End: 최신)    ? 도움말    q 종료",
         "",
@@ -121,7 +125,9 @@ def make_items() -> list[Item]:
     items.append(Item("real", "실물 dry-run", "real", fields=[("backend", "backend", BACKENDS, "omx"),
                                                             ("seed", "seed (sim용)", None, ""),
                                                             ("frames", "frames (fake용)", None, "")]))
-    items.append(Item("info", "실물 구동(안내)"))
+    items.append(Item("real_run", "실물 구동", "real_run", fields=[("backend", "backend", BACKENDS, "omx"),
+                                                                ("seed", "seed (sim용)", None, ""),
+                                                                ("frames", "frames (fake용)", None, "")]))
     return items
 
 
@@ -133,6 +139,8 @@ def state_text(job: Job) -> tuple[str, str]:
         return f"▶ {job.proc.pid}", "run"
     if job.rc is None:
         return "-", "dim"
+    if job.rc == 130:                                      # stopped with Ctrl-C / Space (the real run's normal stop)
+        return "정지 130", "ok"
     return f"rc {job.rc}", "ok" if job.rc == 0 else "err"
 
 
@@ -152,7 +160,7 @@ class TUI:
 
     def _init_colors(self):
         names = {"run": curses.COLOR_GREEN, "err": curses.COLOR_RED, "ok": curses.COLOR_CYAN,
-                 "head": curses.COLOR_YELLOW, "dim": curses.COLOR_WHITE}
+                 "head": curses.COLOR_YELLOW, "dim": curses.COLOR_WHITE, "alert": curses.COLOR_RED}
         self.colors = {k: 0 for k in names}
         try:
             curses.start_color()
@@ -192,8 +200,13 @@ class TUI:
             scr.noutrefresh()
             curses.doupdate()
             return
-        self.put(0, 0, " air-pnp TUI   ↑↓ 선택  Enter 시작  s 중지  i 입력  d 장치  ? 도움말  q 종료", w,
-                 curses.A_REVERSE)
+        rr = self.real_run
+        if rr.running:                                     # the real arm is live: the stop key fills the top bar
+            bar = " ■ 실물 구동 중 ■   Space = 비상 정지 (SIGINT)   ■ "
+            self.put(0, 0, " " * ((w - dw(bar)) // 2) + bar, w, self.colors["alert"] | curses.A_BOLD | curses.A_REVERSE)
+        else:
+            self.put(0, 0, " air-pnp TUI   ↑↓ 선택  Enter 시작  s 중지  i 입력  d 장치  ? 도움말  q 종료", w,
+                     curses.A_REVERSE)
         lw = max(24, min(30, w // 3))
         body_h = h - 3
         # ---- left: job list
@@ -212,13 +225,12 @@ class TUI:
         it = self.items[self.sel]
         x, rw = lw + 1, w - lw - 1
         y = 1
-        if it.job is None:
+        if it.kind == "real_run" and not it.job.running:
             for line in REAL_INFO:
                 for r in wrap(line, rw):
-                    self.put(y, x, r, rw, self.colors["head"] if y == 1 else 0)
+                    self.put(y, x, r, rw, self.colors["err"] if y == 1 else 0)
                     y += 1
-        else:
-            y = self.draw_job(it, x, y, rw, 1 + body_h)
+        y = self.draw_job(it, x, y, rw, 1 + body_h)
         # ---- bottom
         self.put(h - 2, 0, "─" * w, w, self.colors["dim"])
         if self.mode == "input":
@@ -238,15 +250,30 @@ class TUI:
             except curses.error:
                 pass
             msg = self.msg if time.time() - self.msg_t < 8 else self.default_hint(it)
-            self.put(h - 1, 0, msg, w, self.colors["err"] if msg.startswith("✗") else 0)
-        if self.mode in ("form", "devices", "help", "quit"):
+            ask = self.question(it)
+            if ask and not (self.msg and time.time() - self.msg_t < 8):
+                msg = f"확인 질문: i 누르고 y 또는 n 입력 ({ask})"
+            self.put(h - 1, 0, msg, w, self.colors["err"] | curses.A_BOLD if (msg.startswith("✗") or ask) else 0)
+        if self.mode in ("form", "devices", "help", "quit", "confirm"):
             getattr(self, f"draw_{self.mode}")(h, w)
         scr.noutrefresh()
         curses.doupdate()
 
+    @property
+    def real_run(self) -> Job:
+        return next(it.job for it in self.items if it.kind == "real_run")
+
+    def question(self, it: Item) -> str:
+        """The pending y/n question of a running sim / real job (its unterminated prompt), else ''."""
+        j = it.job
+        if j is None or not j.running or it.kind not in ("real", "real_run"):
+            return ""
+        p = j.partial.rstrip()
+        return p[-40:] if p.endswith(("[y/N]", "[Y/n]")) else ""
+
     def default_hint(self, it: Item) -> str:
-        if it.job is None:
-            return "실물 실제 구동은 터미널 명령으로만 (위 안내)"
+        if it.kind == "real_run" and it.job.running:
+            return "Space/s: 비상 정지 (SIGINT)   i: 색/명령 입력 (빨강, r, q)"
         if it.job.running and it.kind in ("sim", "real"):
             return "i: 색/명령 입력 (빨강, r, q …)   s: 중지"
         return "Enter: 옵션 폼 열고 시작" if not it.job.running else "s: 중지"
@@ -343,6 +370,8 @@ class TUI:
     def draw_quit(self, h, w):
         n = sum(j.running for j in self.jobs)
         lines = [f"실행 중인 작업 {n}개를 정리하고 종료할까요?", "y: 종료   n/Esc: 취소"]
+        if self.real_run.running:
+            lines.insert(1, "실물 구동: SIGINT로 정지 → 홈 복귀 없이 현재 자세 유지 후 종료")
         y, x, iw, _ = self.box(h, w, "종료", lines)
         for i, l in enumerate(lines):
             self.put(y + i, x, l, iw)
@@ -368,12 +397,21 @@ class TUI:
             self.put(y + i, x, pad(lab, lab_w) + " " + shown, iw, attr)
         self.put(y + ih - 1, x, lines[-1], iw, self.colors["dim"])
 
+    def draw_confirm(self, h, w):
+        lines = [*YES_PROMPT, "", "> " + self.buf]
+        y, x, iw, _ = self.box(h, w, "실물 구동 확인", lines, bw=min(w - 4, 60))
+        for i, l in enumerate(YES_PROMPT):
+            self.put(y + i, x, l, iw, self.colors["err"] | curses.A_BOLD if i == 0 else 0)
+        self.put(y + 3, x, "> " + self.buf, iw)
+        try:
+            curses.curs_set(1)
+            self.scr.move(y + 3, x + min(dw("> " + self.buf), iw - 1))
+        except curses.error:
+            pass
+
     # ---------------------------------------------------------------- actions
     def open_form(self):
         it = self.items[self.sel]
-        if it.job is None:
-            self.say("실물 실제 구동은 여기서 시작하지 않아요 — 오른쪽 안내를 보세요")
-            return
         if it.job.running:
             self.say(f"{it.label}: 이미 실행 중 (PID {it.job.proc.pid}) — s로 중지")
             return
@@ -407,8 +445,16 @@ class TUI:
         if it.job is None or not it.job.running:
             self.say("실행 중이 아니에요")
             return
+        if it.kind == "real_run":                         # never a q / wait: SIGINT now (= Ctrl-C, holds the pose)
+            self.emergency()
+            return
         self.say(f"{it.label} 중지 중…")
         threading.Thread(target=it.job.stop, daemon=True).start()
+
+    def emergency(self):
+        if self.real_run.interrupt():
+            self.say("■ 정지: SIGINT 보냄 → 현재 자세 유지. '홈 복귀?' 질문엔 i로 y/n (Space 한 번 더 = 그대로 종료)")
+            self.scroll = 0
 
     def key_main(self, k):
         it = self.items[self.sel]
@@ -421,10 +467,10 @@ class TUI:
         elif k == "s":
             self.stop(it)
         elif k == "i":
-            if it.kind in ("sim", "real") and it.job.running:
+            if it.kind in ("sim", "real", "real_run") and it.job.running:
                 self.mode, self.buf = "input", ""
             else:
-                self.say("명령 입력은 실행 중인 시뮬 / 실물 dry-run에만 보낼 수 있어요")
+                self.say("명령 입력은 실행 중인 시뮬 / 실물 작업에만 보낼 수 있어요")
         elif k == "d":
             self.devs = {"video": procs.video_devices(self.jobs), "serial": procs.serial_devices(self.jobs)}
             self.mode = "devices"
@@ -472,7 +518,15 @@ class TUI:
             self.mode = "main"
         elif k in ("\n", "\r", curses.KEY_ENTER):
             self.mode = "main"
-            self.start(it)
+            if it.kind == "real_run":                       # the typed-'yes' modal comes first
+                busy = [o.label for o in self.items
+                        if o.job.running and o.kind in ("mask", "check", "real")] if it.values.get("backend") == "omx" else []
+                if busy:
+                    self.say(f"✗ 먼저 중지하세요 (같은 로봇/카메라): {', '.join(busy)}")
+                else:
+                    self.mode, self.buf = "confirm", ""
+            else:
+                self.start(it)
         elif k in (curses.KEY_UP, curses.KEY_BTAB):
             self.form_i = (self.form_i - 1) % len(fields)
         elif k in (curses.KEY_DOWN, "\t"):
@@ -490,6 +544,25 @@ class TUI:
         if k == curses.KEY_RESIZE:
             curses.update_lines_cols()
             self.scr.clear()                    # full repaint: terminals (Windows Terminal) reflow on resize
+            return
+        if k == " " and self.real_run.running and self.mode != "confirm":
+            self.mode = "main"                              # emergency stop from any screen (input line included)
+            self.emergency()
+            return
+        if self.mode == "confirm":
+            if k == "\x1b":
+                self.mode = "main"
+                self.say("실물 구동 취소")
+            elif k in ("\n", "\r", curses.KEY_ENTER):
+                ok, self.mode = self.buf == "yes", "main"
+                if ok:
+                    self.start(self.items[self.sel])
+                else:
+                    self.say("실물 구동 취소 (yes 를 정확히 입력해야 시작해요)")
+            elif k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                self.buf = self.buf[:-1]
+            elif isinstance(k, str) and k.isprintable() and len(self.buf) < 20:
+                self.buf += k
             return
         if self.mode == "main":
             self.key_main(k)
@@ -600,6 +673,8 @@ def main(argv=None):
             procs.stop_all(jobs)
             for j in jobs:
                 _say(f"[tui]   {j.name}: 종료 코드 {j.proc.returncode}")
+                for line in [ln for ln in list(j.log) if ln.strip()][-4:]:
+                    _say(f"[tui]     | {clean(line)[:160]}")
         _say("[tui] 종료")
     return 0
 

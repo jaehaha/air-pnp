@@ -35,10 +35,16 @@ def add_real_args(ap):
     g.add_argument("--real-config", default=None, help="real-robot YAML (default configs/real.yaml)")
     g.add_argument("--fake-frames", default=None, help="--backend fake: .npz from python -m framework.real.fake --record")
     g.add_argument("--yes", action="store_true", help="--real: do not ask before moving to the home pose (tests)")
+    g.add_argument("--confirm-stdin", action="store_true",
+                   help="--real: ask the confirmations on stdin even without a terminal (the SSH TUI pipes its "
+                        "input line); without it a non-terminal stdin takes the default answer")
+
+
+CONFIRM_STDIN = {"on": False}
 
 
 def _ask(prompt: str, default: bool) -> bool:
-    if not sys.stdin.isatty():
+    if not sys.stdin.isatty() and not CONFIRM_STDIN["on"]:
         return default
     try:
         a = input(prompt).strip().lower()
@@ -68,6 +74,7 @@ def run_real(args) -> int:
     from ..play import HELP, QUIT, RESET, USAGE, _json_default, scene_colors
     if args.score:
         sys.exit("--score 는 시뮬 전용(정답 GT 비교)이라 --real 에서는 쓸 수 없어요")
+    CONFIRM_STDIN["on"] = bool(getattr(args, "confirm_stdin", False))
     if args.web or getattr(args, "viewer", False):
         print("[real] --web / viewer 는 시뮬 전용이라 무시해요")
     try:
@@ -93,6 +100,12 @@ def run_real(args) -> int:
 
     try:
         R = build_robot(args, make_env)
+    except KeyboardInterrupt:                                    # Ctrl-C while loading / connecting
+        print("\n[real] 시작 중 중단")
+        if "env" in env_box:
+            env_box["env"].hold()
+            env_box["env"].close()
+        return 130
     except Exception as e:                                       # noqa: BLE001
         print(f"[real] 시작 실패: {type(e).__name__}: {e}")
         if "env" in env_box:
@@ -105,8 +118,14 @@ def run_real(args) -> int:
     q = env.get_joint_positions()
     print(f"[real] 현재 관절 {np.round(q, 3).tolist()} rad → 홈 {np.round(env.home_q, 3).tolist()} rad "
           f"(최대 {rc.home_speed} rad/s)")
-    if not args.dry_run and not args.yes and not _ask("홈 자세로 천천히 이동할까요? 팔 주변을 비우세요 [y/N] ", False):
-        print("취소했어요.")
+    try:
+        go = args.dry_run or args.yes or _ask("홈 자세로 천천히 이동할까요? 팔 주변을 비우세요 [y/N] ", False)
+    except KeyboardInterrupt:
+        go = False
+        print()
+    if not go:
+        env.hold()
+        print("취소했어요. (현재 자세 유지)")
         env.close()
         return 1
     log, code = [], 0

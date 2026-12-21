@@ -242,6 +242,7 @@ pre{margin:0;background:#1e1f22;color:#d9d9d6;border-radius:6px;padding:8px 10px
  <div class="row"><label>색/명령 <input type="text" class="wide" name="cmdline" placeholder="빨강 · r · q"></label><button class="send">보내기</button></div>
  <div class="note warn">실제 구동은 버튼으로 하지 않아요. 로봇 옆에서 터미널로 실행하세요:
   <code>./run_framework.sh --real</code> (Jetson: <code>docker compose -f deploy/jetson/docker-compose.yml run --rm real</code>).
+  또는 SSH 터미널 UI <code>./tui.sh</code>의 '실물 구동'(yes 확인 + Space 비상 정지).
   홈 이동 전에 확인을 묻고, Ctrl-C면 현재 자세를 유지해요.</div>
  <div class="err"></div>
  <pre></pre>
