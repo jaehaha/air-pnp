@@ -5,7 +5,8 @@ Each job is one child in its own process group: merged stdout/stderr ring buffer
 stop(): 'q' on stdin when a REPL sits at its prompt, else SIGINT -> SIGTERM -> SIGKILL to the group.
 Devices: /dev/video* (+ /sys names) and serial ports, with the processes that hold them (never killed).
 build(kind, options): validated argv for sim / mask / check / real (--dry-run) / real_run (the real robot: only the
-TUI offers it, behind a typed 'yes'; stop = SIGINT first, see Job.interrupt / Job._stop_real_run)."""
+TUI offers it, behind a typed 'yes'; stop = SIGINT first, see Job.interrupt / Job._stop_real_run) / motor_check and
+teleop (framework.real.teleop: read-only connection check; keyboard jog + home, TUI only, teleop behind 'yes')."""
 from __future__ import annotations
 
 import collections
@@ -30,7 +31,8 @@ SIM_CAMERAS = ["overview", "topdown", "wrist", "free"]
 CHECK_ACTIONS = ["motors", "cameras", "hsv", "projection"]
 BACKENDS = ["omx", "sim", "fake"]
 PORT_RE = re.compile(r"(?:localhost|127\.0\.0\.1):(\d{2,5})")
-LOG_LINES = 400
+LOG_LINES = 2000                                   # long tracebacks stay whole
+TELEOP_PARAMS = {"jog_speed": (0.05, 3.0), "home_speed": (0.05, 3.0), "step_deg": (0.5, 15.0), "step_mm": (1.0, 50.0)}
 QUIT_FIRST = {"sim": 6.0, "real": 15.0}            # REPL kinds: seconds to wait after 'q' when idle at the prompt
 
 
@@ -41,13 +43,30 @@ def restore_sigint():
 
 
 # ====================================================================== processes
+class LogBuffer(collections.deque):
+    """Ring buffer that numbers its lines: line i of the buffer is absolute line `first + i` (scroll anchors in the
+    TUI stay on the same text while new lines arrive and old ones fall off)."""
+
+    def __init__(self, maxlen):
+        super().__init__(maxlen=maxlen)
+        self.total = 0                                   # lines ever appended
+
+    def append(self, x):
+        super().append(x)
+        self.total += 1
+
+    @property
+    def first(self) -> int:
+        return self.total - len(self)
+
+
 class Job:
     """One child process (own process group), its merged stdout/stderr ring buffer and the port it announced."""
 
     def __init__(self, name: str, kind: str | None = None):
         self.name, self.kind, self.proc, self.cmd = name, kind or name, None, []
         self.stats, self.stats_t = None, 0.0             # last live_mask '[stats] {json}' (not kept in the log)
-        self.log = collections.deque(maxlen=LOG_LINES)
+        self.log = LogBuffer(LOG_LINES)
         self.port, self.started, self.ended, self.rc, self.meta = None, None, None, None, {}
         self.partial, self._buf = "", b""                # unterminated last output (an input prompt)
         self.lock = threading.Lock()
@@ -103,11 +122,12 @@ class Job:
             if m:
                 self.port = int(m.group(1))
 
-    def send(self, text: str):
+    def send(self, text: str, log: bool = True):
         if not self.running:
             raise RuntimeError(f"{self.name}: 실행 중이 아님")
         with self.lock:                                  # the prompt + answer become one log line
-            self.log.append(f"{self.partial}{text}" if self.partial else f"> {text}")
+            if log:                                      # (log=False: teleop jog keys, one line per key repeat)
+                self.log.append(f"{self.partial}{text}" if self.partial else f"> {text}")
             self.partial, self._buf = "", b""
         self.proc.stdin.write((text + "\n").encode())
         self.proc.stdin.flush()
@@ -349,4 +369,24 @@ def build(kind: str, o: dict, jobs=(), reserved=()) -> tuple[list[str], dict, di
         if str(o.get("seed", "")).strip():
             cmd += ["--seed", str(_int(o["seed"], "seed", 0))]
         return cmd, {}, {}
+    if kind in ("motor_check", "teleop"):                  # framework.real.teleop (TUI only)
+        backend = o.get("backend", "omx")
+        if backend not in BACKENDS:
+            raise ValueError(f"backend: {backend}")
+        cmd = [PY, "-m", "framework.real.teleop", "--backend", backend]
+        if kind == "motor_check":                          # read-only, torque untouched
+            return cmd + ["--check-only"], {}, {}
+        if backend == "sim" and str(o.get("seed", "")).strip():
+            cmd += ["--seed", str(_int(o["seed"], "seed", 0))]
+        for k, (lo, hi) in TELEOP_PARAMS.items():          # blank = configs/real.yaml
+            v = str(o.get(k, "")).strip()
+            if v:
+                try:
+                    x = float(v)
+                except ValueError:
+                    raise ValueError(f"{k}: 숫자가 아님 ({v!r})") from None
+                if not lo <= x <= hi:
+                    raise ValueError(f"{k}: {lo:g}..{hi:g}")
+                cmd += [f"--{k.replace('_', '-')}", f"{x:g}"]
+        return cmd, {}, {"MUJOCO_GL": os.environ.get("MUJOCO_GL", "egl"), "OMP_NUM_THREADS": "2"}
     raise ValueError(f"unknown job {kind}")

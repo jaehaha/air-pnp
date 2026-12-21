@@ -3,13 +3,20 @@
     ./tui.sh                  (or python -m framework.tui)
     Jetson: docker compose -f deploy/jetson/docker-compose.yml run --rm tui
 
-Left: jobs (simulation, camera masking, real_check x4, real robot --dry-run, real robot) with state / PID / exit code.
+Left: jobs (simulation, camera masking, real_check x4, real robot --dry-run, real robot, motor connection check,
+keyboard teleop) with state / PID / exit code.
 Right: the selected job's live log; masking shows live text statistics (blobs per color, centers, pixel counts, fps).
 Bottom: messages and the command line (color commands and y/n answers go to the sim / real stdin).
 Keys: Up/Down select · Enter start (option form) · s stop · i type a command · d devices · ? help · q quit.
+Log: mouse wheel (m toggles mouse capture; copy text with Shift+drag) · [ ] 5 rows · Shift+Up/Down 1 row · PgUp/PgDn
+half a screen · Home/g oldest · End/G newest; the view stays on the same text while new lines arrive (also after the
+job ended) · w saves the job's whole log to outputs/tui_logs/<job>_<time>.log.
 Real robot: start only after typing 'yes' in a modal; the program then asks again before moving home (answer with
 i). While it runs, Space (anywhere) or s sends SIGINT at once = Ctrl-C: the arm holds its pose, then it asks
 whether to go home; a second Space exits holding the pose.
+Keyboard teleop (framework.real.teleop): after 'yes', Enter on it = control keys on (joints q/a w/s e/d r/f t/g, TCP
+arrows + u/j, gripper o/c, h home, +/- speed, [/] step, P save to configs/real.yaml, Esc off); Space = stop here
+(the program keeps running), s = SIGINT (hold and exit).
 Quitting (q, Ctrl-C, closed SSH session = SIGHUP) stops every process this TUI started (the real run: SIGINT first,
 "go home?" answered n). To keep jobs running across SSH drops, run the TUI inside tmux."""
 from __future__ import annotations
@@ -38,11 +45,32 @@ REAL_INFO = ("실물 구동: 로봇이 실제로 움직여요. 먼저 '실물 dr
              "      (i 로 y/n). Space를 한 번 더 누르면 홈 복귀 없이 자세를 유지하고 끝나요.",
              "이 TUI의 카메라 작업(마스킹·점검)은 먼저 중지하세요 (같은 카메라를 동시에 못 열어요).")
 YES_PROMPT = ("로봇 주변을 비우고 정지 준비가 됐나요?", "진행하려면 yes 입력 (그 외는 취소)")
+TELEOP_INFO = ("키보드 조종: 토크를 켜고 키로 팔을 움직여요 (카메라는 열지 않음).",
+               "시작: Enter → 옵션 (빈칸 = configs/real.yaml 값) → 'yes' → 연결 확인 표 → 현재 자세 유지.",
+               "조종: 실행 중에 Enter = 조종 키 켜기 (Esc 끄기). h = 홈 자세로 천천히.",
+               "정지: Space = 그 자리 멈춤 (계속 실행) · s = 종료 (현재 자세 유지, 토크 유지).")
+CHECK_INFO = ("모터 연결 확인: 포트 → 모터 응답(ID·모델) → 위치·토크·온도·전압·오류 표.",
+              "읽기만 해요: 토크를 바꾸지 않아요 (팔이 처지지 않음). 홈 자세 값도 보여줘요.")
+TELEOP_KEYS = {  # key -> command line for framework.real.teleop
+    "q": "j 0 +", "a": "j 0 -", "w": "j 1 +", "s": "j 1 -", "e": "j 2 +", "d": "j 2 -",
+    "r": "j 3 +", "f": "j 3 -", "t": "j 4 +", "g": "j 4 -",
+    "u": "c z +", "j": "c z -", "o": "g +", "c": "g -", "O": "open", "C": "close", "h": "home", "P": "save",
+}
+JOINT_KEYS = ["q/a", "w/s", "e/d", "r/f", "t/g"]
+WHEEL_UP, WHEEL_DOWN = "\x00wheel-up", "\x00wheel-down"     # read_key() results (not printable: never typed text)
+LOG_DIR = procs.OUT / "tui_logs"
+CONTROL_HINT = ("조종 키: q/a w/s e/d r/f t/g 관절 · ↑↓ x ←→ y u/j(PgUp/PgDn) z · o/c 그리퍼 · h 홈 · "
+                "Space 정지 · +/- 속도 · ,/. 홈속도 · [/] 스텝 · P 저장 · Esc 끄기")
 HELP = ("↑/↓ 작업 선택        Enter 시작 (옵션 폼)     s 중지",
         "i 명령 입력 (시뮬/실물: 빨강, r, q, 확인 질문엔 y/n)",
         "Space 실물 구동 비상 정지 (SIGINT, 어느 화면에서나)",
+        "      키보드 조종 중엔 그 자리 정지 (프로그램은 계속)",
+        "키보드 조종: 실행 중 Enter = 조종 키 켜기, Esc = 끄기",
         "d 장치 목록 (카메라·시리얼, 사용 중인 PID)",
-        "PgUp/PgDn 로그 스크롤 (End: 최신)    ? 도움말    q 종료",
+        "로그: 마우스 휠 / [ ] 5줄 / Shift+↑↓ 1줄 / PgUp·PgDn 반 화면",
+        "      Home·g 맨 위, End·G 최신 · w 로그 파일로 저장 (outputs/tui_logs)",
+        "m 마우스 캡처 켜기/끄기 (켜져 있으면 복사: Shift+드래그)",
+        "? 도움말    q 종료",
         "",
         "옵션 폼: ↑/↓ 항목, ←/→ 값 바꾸기, 글자 입력, Enter 시작, Esc 취소",
         "종료하면(q, Ctrl-C, SSH 끊김) 여기서 띄운 프로세스를 모두 정리해요.",
@@ -128,6 +156,13 @@ def make_items() -> list[Item]:
     items.append(Item("real_run", "실물 구동", "real_run", fields=[("backend", "backend", BACKENDS, "omx"),
                                                                 ("seed", "seed (sim용)", None, ""),
                                                                 ("frames", "frames (fake용)", None, "")]))
+    items.append(Item("motor_check", "모터 연결 확인", "motor_check", fields=[("backend", "backend", BACKENDS, "omx")]))
+    items.append(Item("teleop", "키보드 조종", "teleop", fields=[("backend", "backend", BACKENDS, "omx"),
+                                                            ("seed", "seed (sim용)", None, ""),
+                                                            ("jog_speed", "조종 속도 rad/s", None, ""),
+                                                            ("home_speed", "홈 이동 속도 rad/s", None, ""),
+                                                            ("step_deg", "관절 스텝 deg", None, ""),
+                                                            ("step_mm", "TCP 스텝 mm", None, "")]))
     return items
 
 
@@ -149,7 +184,11 @@ class TUI:
     def __init__(self, scr):
         self.scr, self.items, self.sel = scr, make_items(), 0
         self.msg, self.msg_t, self.mode = "", 0.0, "main"      # main | input | form | devices | help | info | quit
-        self.buf, self.form_i, self.scroll, self.quit = "", 0, 0, False
+        self.buf, self.form_i, self.quit = "", 0, False
+        self.anchor = None             # log scroll: None = follow the newest line, else (absolute log line, wrap row)
+        self._view = ([], 0, 0)        # last drawn log: (row ids [(line, wrap row)], visible rows, top row)
+        self._wrap = {}                # job name -> (width, {absolute line: wrapped rows})
+        self.mouse = False
         self.devs = None
         self.colors = {}
         self._init_colors()
@@ -200,13 +239,15 @@ class TUI:
             scr.noutrefresh()
             curses.doupdate()
             return
-        rr = self.real_run
-        if rr.running:                                     # the real arm is live: the stop key fills the top bar
-            bar = " ■ 실물 구동 중 ■   Space = 비상 정지 (SIGINT)   ■ "
+        rr, tj = self.real_run, self.teleop
+        if rr.running or tj.running:                       # the real arm is live: the stop key fills the top bar
+            bar = (" ■ 실물 구동 중 ■   Space = 비상 정지 (SIGINT)   ■ " if rr.running else
+                   " ■ 키보드 조종 중 ■   Space = 정지 (제자리)   " + ("조종 키 켜짐 · Esc 끄기 ■ " if self.mode == "control"
+                                                              else "Enter = 조종 키 ■ "))
             self.put(0, 0, " " * ((w - dw(bar)) // 2) + bar, w, self.colors["alert"] | curses.A_BOLD | curses.A_REVERSE)
         else:
-            self.put(0, 0, " air-pnp TUI   ↑↓ 선택  Enter 시작  s 중지  i 입력  d 장치  ? 도움말  q 종료", w,
-                     curses.A_REVERSE)
+            self.put(0, 0, " air-pnp TUI   ↑↓ 선택  Enter 시작  s 중지  i 입력  휠/[ ] 로그  w 저장  d 장치  ? 도움말  q 종료",
+                     w, curses.A_REVERSE)
         lw = max(24, min(30, w // 3))
         body_h = h - 3
         # ---- left: job list
@@ -225,8 +266,9 @@ class TUI:
         it = self.items[self.sel]
         x, rw = lw + 1, w - lw - 1
         y = 1
-        if it.kind == "real_run" and not it.job.running:
-            for line in REAL_INFO:
+        info = {"real_run": REAL_INFO, "teleop": TELEOP_INFO, "motor_check": CHECK_INFO}.get(it.kind)
+        if info and not it.job.running:
+            for line in info:
                 for r in wrap(line, rw):
                     self.put(y, x, r, rw, self.colors["err"] if y == 1 else 0)
                     y += 1
@@ -250,6 +292,8 @@ class TUI:
             except curses.error:
                 pass
             msg = self.msg if time.time() - self.msg_t < 8 else self.default_hint(it)
+            if self.mode == "control":
+                msg = CONTROL_HINT if time.time() - self.msg_t >= 3 else self.msg
             ask = self.question(it)
             if ask and not (self.msg and time.time() - self.msg_t < 8):
                 msg = f"확인 질문: i 누르고 y 또는 n 입력 ({ask})"
@@ -263,6 +307,10 @@ class TUI:
     def real_run(self) -> Job:
         return next(it.job for it in self.items if it.kind == "real_run")
 
+    @property
+    def teleop(self) -> Job:
+        return next(it.job for it in self.items if it.kind == "teleop")
+
     def question(self, it: Item) -> str:
         """The pending y/n question of a running sim / real job (its unterminated prompt), else ''."""
         j = it.job
@@ -274,6 +322,8 @@ class TUI:
     def default_hint(self, it: Item) -> str:
         if it.kind == "real_run" and it.job.running:
             return "Space/s: 비상 정지 (SIGINT)   i: 색/명령 입력 (빨강, r, q)"
+        if it.kind == "teleop" and it.job.running:
+            return "Enter: 조종 키 켜기   Space: 정지   s: 종료 (자세 유지)   i: 명령 (jog_speed=0.4, home, status)"
         if it.job.running and it.kind in ("sim", "real"):
             return "i: 색/명령 입력 (빨강, r, q …)   s: 중지"
         return "Enter: 옵션 폼 열고 시작" if not it.job.running else "s: 중지"
@@ -295,23 +345,111 @@ class TUI:
             y += 2
         if it.kind == "mask" and j.running:
             y = self.draw_stats(j, x, y, rw)
-        self.put(y, x, "─ 로그 " + ("(스크롤 중, End: 최신) " if self.scroll else "") + "─" * rw, rw, self.colors["dim"])
+        if it.kind == "teleop" and j.running:
+            y = self.draw_teleop(j, x, y, rw)
+        title_y = y
         y += 1
-        rows = []
-        log = list(j.log) + ([j.partial] if j.partial and j.running else [])
-        for line in log[-300:]:
-            rows += wrap(clean(line), rw)
+        ids, texts = self.log_rows(j, rw)
         n = bottom - y
         if n <= 0:
             return y
-        self.scroll = max(0, min(self.scroll, max(0, len(rows) - n)))
-        end = len(rows) - self.scroll
-        for r in rows[max(0, end - n):end]:
+        last_top = max(0, len(ids) - n)
+        top = last_top
+        if self.anchor is not None:                       # content-anchored: new lines do not move the view
+            top = next((i for i, a in enumerate(ids) if a >= self.anchor), 0)
+            if top >= last_top:
+                top, self.anchor = last_top, None         # reached the bottom: follow again
+        self._view = (ids, n, top)
+        pos = f"{top + 1}–{min(top + n, len(ids))}/{len(ids)}" if ids else "0/0"
+        title = f"─ 로그 {pos} " + ("↑스크롤 중 (End: 최신) " if self.anchor is not None else "")
+        self.put(title_y, x, title + "─" * rw, rw, self.colors["head"] if self.anchor is not None else self.colors["dim"])
+        for r in texts[top:top + n]:
             attr = self.colors["err"] if re.search(r"Error|Traceback|오류|실패|✗", r) else (
                 self.colors["run"] if re.search(r"성공|✓", r) else 0)
             self.put(y, x, r, rw, attr)
             y += 1
         return y
+
+    def log_rows(self, j: Job, rw):
+        """All log lines wrapped to rw cells: (row ids [(absolute line, wrap row)], row texts). Wrapping is cached
+        per line, so 2000 lines cost nothing per frame."""
+        width, cache = self._wrap.get(j.name, (None, {}))
+        if width != rw:
+            cache = {}
+        lines, first = list(j.log), j.log.first
+        ids, texts, keep = [], [], {}
+        for i, line in enumerate(lines):
+            a = first + i
+            rows = cache.get(a) or wrap(clean(line), rw)
+            keep[a] = rows
+            ids += [(a, k) for k in range(len(rows))]
+            texts += rows
+        self._wrap[j.name] = (rw, keep)
+        if j.partial and j.running:                       # an unanswered prompt (not cached: it grows)
+            rows = wrap(clean(j.partial), rw)
+            ids += [(j.log.total, k) for k in range(len(rows))]
+            texts += rows
+        return ids, texts
+
+    def scroll(self, delta=None, to=None):
+        """Move the log view by delta rows (negative = older) or to 'top' / 'end'."""
+        ids, n, top = self._view
+        last_top = max(0, len(ids) - n)
+        if to == "end":
+            self.anchor = None
+            return
+        new = 0 if to == "top" else max(0, min(top + delta, last_top))
+        self.anchor = None if new >= last_top else ids[new]
+
+    def scroll_key(self, k, text_mode=False) -> bool:
+        """Log scrolling keys; text_mode (input line / control keys): only keys that cannot be typed text."""
+        _, n, _ = self._view
+        half = max(1, n // 2)
+        moves = {WHEEL_UP: -3, WHEEL_DOWN: 3, curses.KEY_SR: -1, curses.KEY_SF: 1}
+        if not text_mode:
+            moves.update({"[": -5, "]": 5, curses.KEY_PPAGE: -half, curses.KEY_NPAGE: half})
+        if k in moves:
+            self.scroll(moves[k])
+        elif k == curses.KEY_HOME or (k == "g" and not text_mode):
+            self.scroll(to="top")
+        elif k == curses.KEY_END or (k == "G" and not text_mode):
+            self.scroll(to="end")
+        else:
+            return False
+        return True
+
+    def save_log(self, it: Item):
+        j = it.job
+        if not j.log:
+            self.say("저장할 로그가 없어요")
+            return
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            path = LOG_DIR / f"{it.key}_{time.strftime('%Y%m%d_%H%M%S')}.log"
+            st, _ = state_text(j)
+            head = [f"# {it.label} ({it.key})  상태: {st}  저장: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+                    f"# 명령: {' '.join(j.cmd)}"]
+            if j.log.first:
+                head.append(f"# (앞부분 {j.log.first}줄은 버퍼 {procs.LOG_LINES}줄을 넘어 잘림)")
+            body = list(j.log) + ([j.partial] if j.partial and j.running else [])
+            path.write_text("\n".join(head + [clean(l) for l in body]) + "\n", encoding="utf-8")
+            self.say(f"로그 저장: {path.relative_to(procs.ROOT)} ({len(body)}줄)")
+        except OSError as e:
+            self.say(f"✗ 로그 저장 실패: {e}")
+
+    def set_mouse(self, on: bool):
+        if not hasattr(curses, "mousemask"):
+            return
+        mask = 0
+        if on:
+            for b in ("BUTTON4_PRESSED", "BUTTON5_PRESSED"):
+                mask |= getattr(curses, b, 0)
+        try:
+            curses.mousemask(mask)
+            curses.mouseinterval(0)
+        except curses.error:
+            on = False
+        self.mouse = on
 
     def draw_stats(self, j: Job, x, y, rw) -> int:
         s = j.stats
@@ -331,6 +469,38 @@ class TUI:
             self.put(y, x, line, rw, self.colors["run"] if v.get("n") else self.colors["dim"])
             y += 1
         return y
+
+    def draw_teleop(self, j: Job, x, y, rw) -> int:
+        s = j.stats
+        if not s or s.get("type") != "teleop":
+            self.put(y, x, "연결 확인 중…", rw, self.colors["dim"])
+            return y + 1
+        stale = time.time() - j.stats_t > 2
+        mode = {"hold": "정지(유지)", "jog": "조종", "home": "홈 이동 중"}.get(s["mode"], s["mode"])
+        self.put(y, x, f"상태 {mode}" + (f" · {s['note']}" if s.get("note") else "") + ("   (갱신 멈춤)" if stale else ""),
+                 rw, self.colors["err"] if stale else self.colors["head"] | curses.A_BOLD)
+        y += 1
+        self.put(y, x, pad("관절", 16) + "   현재    목표      한계        홈  키", rw, self.colors["dim"])
+        y += 1
+        for i, n in enumerate(s["names"]):
+            near = min(s["q"][i] - s["lo"][i], s["hi"][i] - s["q"][i]) < 5
+            line = (f"{pad(f'J{i + 1} {n}', 16)} {s['q'][i]:7.1f} {s['tgt'][i]:7.1f} {s['lo'][i]:5.0f}..{s['hi'][i]:<4.0f}"
+                    f" {s['home'][i]:6.1f}  {JOINT_KEYS[i] if i < len(JOINT_KEYS) else ''}")
+            self.put(y, x, line, rw, self.colors["err"] if near else 0)
+            y += 1
+        g = (f"{s['grip_pct']:.0f}% (열림 {s['grip']:.2f})" if s.get("grip_ok") else f"{s['grip_pct']:.0f}% (보정 전: 못 움직임)")
+        self.put(y, x, f"그리퍼 {g}  {s['current_mA']} mA   o/c 한 칸 · O/C 끝까지", rw)
+        y += 1
+        t = s["tcp_mm"]
+        self.put(y, x, f"TCP x {t[0]} y {t[1]} z {t[2]} mm   ↑↓ x · ←→ y · u/j z", rw)
+        y += 1
+        pr = s["params"]
+        self.put(y, x, f"속도 조종 {pr['jog_speed']:.2f} (+/-) · 홈 {pr['home_speed']:.2f} (,/.) rad/s · 최대 "
+                       f"{s['max_joint_vel']:g} · 스텝 {pr['step_deg']:g}° / {pr['step_mm']:g} mm ([/])", rw, self.colors["ok"])
+        y += 1
+        self.put(y, x, f"안전: 재동기 {s['resyncs']} · 바닥 정지 {s['floor_holds']} · 관절 한계 {s['clipped']}   "
+                       f"h 홈 · P 저장 · {s['backend']}", rw, self.colors["dim"])
+        return y + 1
 
     def box(self, h, w, title, lines, bh=None, bw=None):
         bw = min(w - 4, bw or max(40, max(dw(l) for l in lines) + 4, dw(title) + 6))
@@ -372,6 +542,8 @@ class TUI:
         lines = [f"실행 중인 작업 {n}개를 정리하고 종료할까요?", "y: 종료   n/Esc: 취소"]
         if self.real_run.running:
             lines.insert(1, "실물 구동: SIGINT로 정지 → 홈 복귀 없이 현재 자세 유지 후 종료")
+        if self.teleop.running:
+            lines.insert(1, "키보드 조종: SIGINT로 정지 → 현재 자세 유지 후 종료")
         y, x, iw, _ = self.box(h, w, "종료", lines)
         for i, l in enumerate(lines):
             self.put(y + i, x, l, iw)
@@ -399,7 +571,7 @@ class TUI:
 
     def draw_confirm(self, h, w):
         lines = [*YES_PROMPT, "", "> " + self.buf]
-        y, x, iw, _ = self.box(h, w, "실물 구동 확인", lines, bw=min(w - 4, 60))
+        y, x, iw, _ = self.box(h, w, f"{self.items[self.sel].label} 확인", lines, bw=min(w - 4, 60))
         for i, l in enumerate(YES_PROMPT):
             self.put(y + i, x, l, iw, self.colors["err"] | curses.A_BOLD if i == 0 else 0)
         self.put(y + 3, x, "> " + self.buf, iw)
@@ -412,6 +584,10 @@ class TUI:
     # ---------------------------------------------------------------- actions
     def open_form(self):
         it = self.items[self.sel]
+        if it.kind == "teleop" and it.job.running:
+            self.mode = "control"
+            self.say("조종 키 켜짐 (Esc 끄기, Space 정지)")
+            return
         if it.job.running:
             self.say(f"{it.label}: 이미 실행 중 (PID {it.job.proc.pid}) — s로 중지")
             return
@@ -436,7 +612,7 @@ class TUI:
         try:
             cmd, meta, env = procs.build(it.kind, opts, self.jobs)
             it.job.start(cmd, meta, env)
-            self.scroll = 0
+            self.anchor = None
             self.say(f"{it.label} 시작 (PID {it.job.proc.pid})")
         except (ValueError, RuntimeError, OSError) as e:
             self.say(f"✗ {e}")
@@ -448,26 +624,81 @@ class TUI:
         if it.kind == "real_run":                         # never a q / wait: SIGINT now (= Ctrl-C, holds the pose)
             self.emergency()
             return
+        if it.kind == "teleop":                           # SIGINT now: holds the pose and exits
+            it.job.interrupt()
+            self.say("키보드 조종 종료: SIGINT → 현재 자세 유지")
+            return
         self.say(f"{it.label} 중지 중…")
         threading.Thread(target=it.job.stop, daemon=True).start()
+
+    def teleop_cmd(self, line: str):
+        try:                                              # jog keys repeat ~30/s: not logged (the panel shows them)
+            self.teleop.send(line, log=line.split()[0] not in ("j", "c", "g"))
+        except (RuntimeError, OSError) as e:
+            self.say(f"✗ {e}")
+
+    def teleop_param(self, key: str, factor: float):
+        """Speed / step keys: scale the value (the last one sent, until the program's stats report it back)."""
+        j, mine = self.teleop, getattr(self, "_tp", {})
+        cur = (j.stats or {}).get("params", {}).get(key)
+        if key in mine and mine[key][1] > j.stats_t - 0.5:
+            cur = mine[key][0]
+        if cur is None:
+            return
+        lo, hi = procs.TELEOP_PARAMS[key]
+        new = float(f"{min(max(cur * factor, lo), hi):.3g}")
+        self._tp = dict(mine, **{key: (new, time.time())})
+        self.teleop_cmd(f"{key}={new:g}")
+
+    def key_control(self, k):
+        """Control mode: every key goes to the teleop program (one command line per key press / repeat)."""
+        if not self.teleop.running:
+            self.mode = "main"
+            return
+        if k in (WHEEL_UP, WHEEL_DOWN, curses.KEY_SR, curses.KEY_SF):
+            self.scroll_key(k, text_mode=True)
+            return
+        if k == "\x1b":
+            self.mode = "main"
+            self.teleop_cmd("stop")
+            self.say("조종 키 꺼짐 (정지)")
+        elif k in TELEOP_KEYS:
+            self.teleop_cmd(TELEOP_KEYS[k])
+        elif k in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_PPAGE, curses.KEY_NPAGE):
+            self.teleop_cmd({curses.KEY_UP: "c x +", curses.KEY_DOWN: "c x -", curses.KEY_LEFT: "c y +",
+                             curses.KEY_RIGHT: "c y -", curses.KEY_PPAGE: "c z +", curses.KEY_NPAGE: "c z -"}[k])
+        elif k in ("+", "="):
+            self.teleop_param("jog_speed", 1.25)
+        elif k == "-":
+            self.teleop_param("jog_speed", 0.8)
+        elif k == ".":
+            self.teleop_param("home_speed", 1.25)
+        elif k == ",":
+            self.teleop_param("home_speed", 0.8)
+        elif k in ("]", "["):
+            f = 1.5 if k == "]" else 1 / 1.5
+            self.teleop_param("step_deg", f)
+            self.teleop_param("step_mm", f)
+        elif isinstance(k, str) and k.isprintable():
+            self.say(f"조종 키가 아니에요: {k!r}  (Esc = 조종 키 끄기)")
 
     def emergency(self):
         if self.real_run.interrupt():
             self.say("■ 정지: SIGINT 보냄 → 현재 자세 유지. '홈 복귀?' 질문엔 i로 y/n (Space 한 번 더 = 그대로 종료)")
-            self.scroll = 0
+            self.anchor = None
 
     def key_main(self, k):
         it = self.items[self.sel]
         if k in (curses.KEY_UP, "k"):
-            self.sel, self.scroll = (self.sel - 1) % len(self.items), 0
+            self.sel, self.anchor = (self.sel - 1) % len(self.items), None
         elif k in (curses.KEY_DOWN, "j"):
-            self.sel, self.scroll = (self.sel + 1) % len(self.items), 0
+            self.sel, self.anchor = (self.sel + 1) % len(self.items), None
         elif k in ("\n", "\r", curses.KEY_ENTER):
             self.open_form()
         elif k == "s":
             self.stop(it)
         elif k == "i":
-            if it.kind in ("sim", "real", "real_run") and it.job.running:
+            if it.kind in ("sim", "real", "real_run", "teleop") and it.job.running:
                 self.mode, self.buf = "input", ""
             else:
                 self.say("명령 입력은 실행 중인 시뮬 / 실물 작업에만 보낼 수 있어요")
@@ -481,15 +712,19 @@ class TUI:
                 self.mode = "quit"
             else:
                 self.quit = True
-        elif k == curses.KEY_PPAGE:
-            self.scroll += 10
-        elif k == curses.KEY_NPAGE:
-            self.scroll = max(0, self.scroll - 10)
-        elif k in (curses.KEY_END, "G"):
-            self.scroll = 0
+        elif self.scroll_key(k):
+            pass
+        elif k == "w":
+            self.save_log(it)
+        elif k == "m":
+            self.set_mouse(not self.mouse)
+            self.say("마우스 캡처 켜짐: 휠 = 로그 스크롤 (복사: Shift+드래그)" if self.mouse else
+                     "마우스 캡처 꺼짐: 터미널 기본 선택/복사 (로그는 [ ] PgUp/PgDn)")
 
     def key_input(self, k):
         it = self.items[self.sel]
+        if self.scroll_key(k, text_mode=True):
+            return
         if k == "\x1b":
             self.mode = "main"
         elif k in ("\n", "\r", curses.KEY_ENTER):
@@ -497,7 +732,7 @@ class TUI:
             if text:
                 try:
                     it.job.send(text)
-                    self.scroll = 0
+                    self.anchor = None
                     self.say(f"보냄: {text}")
                 except (RuntimeError, OSError) as e:
                     self.say(f"✗ {e}")
@@ -518,13 +753,15 @@ class TUI:
             self.mode = "main"
         elif k in ("\n", "\r", curses.KEY_ENTER):
             self.mode = "main"
-            if it.kind == "real_run":                       # the typed-'yes' modal comes first
-                busy = [o.label for o in self.items
-                        if o.job.running and o.kind in ("mask", "check", "real")] if it.values.get("backend") == "omx" else []
-                if busy:
-                    self.say(f"✗ 먼저 중지하세요 (같은 로봇/카메라): {', '.join(busy)}")
-                else:
-                    self.mode, self.buf = "confirm", ""
+            uses = {"real_run": ("mask", "check", "real", "teleop", "motor_check"),
+                    "teleop": ("check", "real", "real_run", "motor_check"),
+                    "motor_check": ("check", "real", "real_run", "teleop")}.get(it.kind, ())
+            busy = [o.label for o in self.items
+                    if o.job.running and o.kind in uses] if it.values.get("backend") == "omx" else []
+            if busy:
+                self.say(f"✗ 먼저 중지하세요 (같은 로봇/카메라): {', '.join(busy)}")
+            elif it.kind in ("real_run", "teleop"):         # the typed-'yes' modal comes first
+                self.mode, self.buf = "confirm", ""
             else:
                 self.start(it)
         elif k in (curses.KEY_UP, curses.KEY_BTAB):
@@ -541,6 +778,8 @@ class TUI:
             it.values[name] = val + k
 
     def handle(self, k):
+        if k is None:                                       # mouse event that is not the wheel
+            return
         if k == curses.KEY_RESIZE:
             curses.update_lines_cols()
             self.scr.clear()                    # full repaint: terminals (Windows Terminal) reflow on resize
@@ -548,6 +787,12 @@ class TUI:
         if k == " " and self.real_run.running and self.mode != "confirm":
             self.mode = "main"                              # emergency stop from any screen (input line included)
             self.emergency()
+            return
+        if k == " " and self.teleop.running and self.mode != "confirm":
+            if self.mode != "control":                      # stop here from any screen; control mode stays on
+                self.mode = "main"
+            self.teleop_cmd("stop")
+            self.say("■ 정지: 그 자리 유지 (조종 계속 가능)")
             return
         if self.mode == "confirm":
             if k == "\x1b":
@@ -566,6 +811,8 @@ class TUI:
             return
         if self.mode == "main":
             self.key_main(k)
+        elif self.mode == "control":
+            self.key_control(k)
         elif self.mode == "input":
             self.key_input(k)
         elif self.mode == "form":
@@ -582,30 +829,49 @@ class TUI:
         """get_wch() plus raw CSI / SS3 arrow sequences that terminfo did not map (terminals that ignore keypad
         mode send ESC [ A instead of ESC O A)."""
         k = self.scr.get_wch()
+        if k == curses.KEY_MOUSE:
+            try:
+                b = curses.getmouse()[4]
+            except curses.error:
+                return None
+            if b & getattr(curses, "BUTTON4_PRESSED", 0):
+                return WHEEL_UP
+            if b & getattr(curses, "BUTTON5_PRESSED", 0):
+                return WHEEL_DOWN
+            return None
         if k != "\x1b":
             return k
         seq = ""
         self.scr.timeout(30)
         try:
-            while len(seq) < 6:
+            while len(seq) < 16:
                 c = self.scr.get_wch()
                 if not isinstance(c, str):
                     break
                 seq += c
-                if seq[-1].isalpha() or seq[-1] == "~":
+                if seq == "[M":                            # X10 mouse report: 3 raw bytes follow
+                    for _ in range(3):
+                        seq += self.scr.get_wch()
                     break
-        except curses.error:
+                if len(seq) > 1 and (seq[-1].isalpha() or seq[-1] == "~"):
+                    break
+        except (curses.error, TypeError):
             pass
         finally:
             self.scr.timeout(250)
         if not seq:
             return "\x1b"
+        m = re.fullmatch(r"\[<(\d+);\d+;\d+[Mm]", seq)            # SGR mouse report
+        btn = int(m.group(1)) if m else (ord(seq[2]) - 32 if seq.startswith("[M") and len(seq) == 5 else None)
+        if btn is not None:
+            return {64: WHEEL_UP, 65: WHEEL_DOWN}.get(btn & ~0x1c)   # wheel (any modifier), else ignored
         return ESC_SEQ.get(seq[1:] if seq[0] in "[O" else "", "\x1b" if seq else "")
 
     def run(self):
         self.scr.timeout(250)
         self.scr.keypad(True)
         self.scr.idcok(False)          # no insert/delete-char shortcuts: they misplace wide (Hangul) cells on some terminals
+        self.set_mouse(True)           # wheel = log scroll (m toggles; terminal text selection: Shift+drag)
         while not self.quit and not STOP["flag"]:
             self.draw()
             try:
@@ -631,7 +897,8 @@ ESC_SEQ = {}
 def _esc_table():
     ESC_SEQ.update({"A": curses.KEY_UP, "B": curses.KEY_DOWN, "C": curses.KEY_RIGHT, "D": curses.KEY_LEFT,
                     "H": curses.KEY_HOME, "F": curses.KEY_END, "5~": curses.KEY_PPAGE, "6~": curses.KEY_NPAGE,
-                    "4~": curses.KEY_END, "1~": curses.KEY_HOME, "Z": curses.KEY_BTAB})
+                    "4~": curses.KEY_END, "1~": curses.KEY_HOME, "Z": curses.KEY_BTAB,
+                    "1;2A": curses.KEY_SR, "1;2B": curses.KEY_SF})      # Shift+Up / Shift+Down
 
 
 def main(argv=None):

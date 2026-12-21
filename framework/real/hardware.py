@@ -17,8 +17,16 @@ class Hardware:
     name = "base"
     realtime = True                    # RealEnv paces steps to the control rate (False: SimHardware steps physics)
 
-    def connect(self, torque: bool):
+    def connect(self, torque: bool, cameras: bool = True):
         ...
+
+    def diagnose(self) -> list[dict]:
+        """Per motor state for the connection check (simulated backends: the joints they model)."""
+        r = self.read()
+        names = list(self.rc.joint_names) + ["gripper"]
+        pos = list(r["arm_deg"]) + [r["grip_pct"]]
+        return [{"name": n, "id": i + 11, "model": self.name, "pos": float(p), "torque": 1, "temp_C": None,
+                 "volt": None, "error": 0} for i, (n, p) in enumerate(zip(names, pos))]
 
     def read(self) -> dict:
         """{"arm_deg": (5,), "grip_pct": float, "grip_current_mA": float}"""
@@ -45,18 +53,45 @@ class OmxHardware(Hardware):
     def __init__(self, rc):
         self.rc, self.robot, self.cams = rc, None, {}
 
-    def connect(self, torque: bool):
+    def open_bus(self):
+        """Serial port + handshake only (LeRobot checks every motor answers with the right model). Torque untouched."""
         try:
-            from lerobot.cameras.opencv import OpenCVCamera, OpenCVCameraConfig
-            from lerobot.motors.dynamixel import OperatingMode
             from lerobot.robots.omx_follower import OmxFollower, OmxFollowerConfig
         except ImportError as e:
-            raise RuntimeError(f"LeRobot(omx_follower, dynamixel, opencv)를 import 하지 못했어요: {e}") from e
+            raise RuntimeError(f"LeRobot(omx_follower, dynamixel)를 import 하지 못했어요: {e}") from e
         rc = self.rc
         self.robot = OmxFollower(OmxFollowerConfig(port=rc.port, id=rc.robot_id, use_degrees=True,
                                                    disable_torque_on_disconnect=False))
+        self.robot.bus.connect()
+
+    def diagnose(self) -> list[dict]:
+        """Per motor: id, model, position, torque, temperature, input voltage, hardware error (read-only)."""
+        bus, out = self.robot.bus, []
+        regs = {}
+        for reg in ("Present_Position", "Torque_Enable", "Present_Temperature", "Present_Input_Voltage",
+                    "Hardware_Error_Status"):
+            try:
+                regs[reg] = bus.sync_read(reg, normalize=False) if reg != "Present_Position" else bus.sync_read(reg)
+            except Exception as e:                               # noqa: BLE001
+                regs[reg] = {"_err": str(e)}
+        for name, m in bus.motors.items():
+            g = {k: v.get(name) for k, v in regs.items()}
+            out.append({"name": name, "id": m.id, "model": m.model, "pos": g["Present_Position"],
+                        "torque": g["Torque_Enable"], "temp_C": g["Present_Temperature"],
+                        "volt": None if g["Present_Input_Voltage"] is None else g["Present_Input_Voltage"] / 10,
+                        "error": g["Hardware_Error_Status"]})
+        return out
+
+    def connect(self, torque: bool, cameras: bool = True):
+        try:
+            from lerobot.cameras.opencv import OpenCVCamera, OpenCVCameraConfig
+            from lerobot.motors.dynamixel import OperatingMode
+        except ImportError as e:
+            raise RuntimeError(f"LeRobot(omx_follower, dynamixel, opencv)를 import 하지 못했어요: {e}") from e
+        rc = self.rc
+        if self.robot is None:
+            self.open_bus()
         bus = self.robot.bus
-        bus.connect()
         bus.disable_torque()                            # everything below with torque off
         if not bus.is_calibrated:
             if not rc.allow_factory_calibration:
@@ -77,7 +112,7 @@ class OmxHardware(Hardware):
         bus.sync_write("Goal_Position", bus.sync_read("Present_Position"))
         if torque:
             bus.enable_torque()
-        for name, c in rc.cameras.items():
+        for name, c in (rc.cameras.items() if cameras else ()):
             cfg = OpenCVCameraConfig(index_or_path=c["index_or_path"], fps=c.get("fps", 30), width=c.get("width"),
                                      height=c.get("height"), **({"fourcc": c["fourcc"]} if c.get("fourcc") else {}))
             cam = OpenCVCamera(cfg)
@@ -178,20 +213,24 @@ class FakeHardware(Hardware):
     realtime = False
 
     def __init__(self, rc, path, home_q, lag: float = 0.3):
-        d = np.load(path)
-        self.rc, self.ov, self.wr = rc, d["overview"], d["wrist"]
-        self._K, self._T = d["K_overview"], d["T_overview"]
+        self.rc = rc
+        if path:
+            d = np.load(path)
+            self.ov, self.wr, self._K, self._T = d["overview"], d["wrist"], d["K_overview"], d["T_overview"]
+        else:                                           # joints only (keyboard teleop tests): no frames
+            self.ov = self.wr = self._K = self._T = None
         self.lag = lag
         self.arm_deg = rc.q_to_deg(np.asarray(home_q, float))
         self.grip_pct = None
         self.cmd = None
 
     def fill_calibration(self, rc):
-        h, w = self.ov.shape[:2]
-        if rc.overview.K is None:
-            rc.overview.K, rc.overview.size = self._K, (w, h)
-        if rc.overview.T is None:
-            rc.overview.T = self._T
+        if self.ov is not None:
+            h, w = self.ov.shape[:2]
+            if rc.overview.K is None:
+                rc.overview.K, rc.overview.size = self._K, (w, h)
+            if rc.overview.T is None:
+                rc.overview.T = self._T
         if rc.grip_open_pct is None:
             rc.grip_open_pct, rc.grip_closed_pct = 100.0, 0.0
         if rc.current_min_mA is None:

@@ -57,3 +57,8 @@ kinematics: configs/omx_kinematics.json   # MuJoCo 없이 쓰는 FK/IK 체인 (p
 env:                             # configs/env.yaml 위에 덮어씀 (같은 키). 실물 조명에 맞춘 HSV 등
   perception: {}                 # TODO: 예) perception: {hsv: {red: [[[0, 120, 70], [8, 255, 255]]]}, bowl_hsv: [[[11, 150, 25], [18, 185, 170]]]}
                                  #   python -m framework.real_check --hsv 로 마스크 미리보기 저장해서 조정
+
+teleop:                          # 키보드 조종 (TUI '키보드 조종' / python -m framework.real.teleop). TUI에서 P = 저장
+  jog_speed: 0.3                 # 키를 누르고 있을 때 최대 관절 속도 [rad/s] (safety.max_joint_vel 이하)
+  step_deg: 3.0                  # 관절 키 한 번 = 이만큼 [deg]
+  step_mm: 10.0                  # 방향키(TCP 이동) 한 번 = 이만큼 [mm]

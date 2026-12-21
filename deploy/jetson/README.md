@@ -41,9 +41,13 @@ cd air-pnp
 docker compose -f deploy/jetson/docker-compose.yml run --rm tui
 ```
 
-- 화면: 왼쪽 작업 목록(시뮬 · 마스킹 · 점검 motors/cameras/hsv/projection · 실물 dry-run · 실물 구동), 오른쪽 로그,
+- 화면: 왼쪽 작업 목록(시뮬 · 마스킹 · 점검 motors/cameras/hsv/projection · 실물 dry-run · 실물 구동 · 모터 연결 확인 · 키보드 조종), 오른쪽 로그,
   아래 입력줄. 키: `↑↓` 선택, `Enter` 옵션 폼 열고 시작, `s` 중지, `i` 색 명령·y/n 입력(빨강, r, q …), `d` 장치,
   `?` 도움말, `q` 종료, `Space` 실물 비상 정지.
+- 로그 스크롤: 마우스 휠, `[` `]` 5줄, `Shift+↑↓` 1줄, `PgUp/PgDn` 반 화면, `Home`/`g` 맨 위, `End`/`G` 최신.
+  스크롤 중에는 새 로그가 와도 보던 위치가 유지되고, 작업이 끝난 뒤에도 볼 수 있어요. 제목줄에 `120–140/400` 처럼 위치가 나와요.
+  마우스 캡처 중에는 텍스트 복사를 `Shift+드래그`로 하세요(`m` = 마우스 캡처 끄기/켜기).
+  `w` = 선택한 작업의 전체 로그를 `outputs/tui_logs/<작업>_<시각>.log`로 저장(오류 공유용, 버퍼 2000줄).
 - 마스킹은 영상 없이 색별 개수 · 중심 픽셀 · 픽셀 수 · fps를 텍스트로 갱신합니다.
 - 영상이 필요하면 화면에 나온 포트로 노트북에서 한 번 더 접속합니다: `ssh -L 8080:localhost:8080 <user>@<jetson>`
   (시뮬 8080, 마스킹 8082 …) → 노트북 브라우저 `http://localhost:8080`.
@@ -60,6 +64,21 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
   - 실물 구동 중 TUI를 끝내거나 SSH가 끊기면(tmux 밖): SIGINT → 홈 복귀 질문에 자동으로 `n` → 자세 유지·토크 유지로 종료.
   - 실물 구동 중 입력줄에는 공백 없는 명령만 쓰세요(빨강, red, r, q): `Space`는 항상 정지 키입니다.
   - 웹 런처에는 실물 구동이 없습니다(정지 키가 네트워크·브라우저를 거치지 않도록 TUI에서만).
+- 모터 연결·홈 자세 테스트 (실물 구동 전에):
+  1. **모터 연결 확인** (`omx`): 포트 → 모터 응답(ID·모델) → 위치·토크·온도·전압·하드웨어 오류 표와 홈 자세 값.
+     읽기만 하고 토크를 바꾸지 않습니다. (`점검 motors`는 토크를 끄므로 팔이 처질 수 있어요.)
+  2. **키보드 조종**: `Enter` → 옵션(빈칸 = `configs/real.yaml` 값) → `yes` → 같은 연결 확인 후 토크를 켜고 현재 자세를 유지합니다
+     (카메라는 열지 않음). 실행 중 `Enter` = 조종 키 켜기(상단 바 표시), `Esc` = 끄기.
+     - 관절: `q/a` J1, `w/s` J2, `e/d` J3, `r/f` J4, `t/g` J5 (+/−, 한 번 = 관절 스텝). 누르고 있으면 계속, 떼면 바로 멈춤.
+     - 그리퍼 끝(TCP): `↑↓` x(앞뒤), `←→` y(좌우), `u/j` 또는 `PgUp/PgDn` z(위아래). 그리퍼: `o/c` 한 칸, `O/C` 끝까지
+       (`joints.gripper_open_pct / closed_pct`가 비어 있으면 그리퍼는 안 움직임).
+     - `h` = 홈 자세(`configs/env.yaml robot.home_q`, null이면 로봇 기본값 [0, -1.0, 0.6, 1.2, 0] rad)로 홈 속도로 천천히.
+     - `Space` = 그 자리 정지(프로그램은 계속), `s`(조종 키 꺼진 상태) = 종료: SIGINT → 자세 유지, 토크 유지.
+     - 파라미터: `+/-` 조종 속도, `,/.` 홈 속도, `[/]` 스텝(관절 deg·TCP mm 함께). 속도는 `safety.max_joint_vel`을 넘지 않습니다.
+       `P` = `configs/real.yaml`에 저장(`teleop.jog_speed / step_deg / step_mm`, `safety.home_speed`: 실물 구동의 홈 속도도 바뀜).
+       `i`로 직접 입력도 돼요: `jog_speed=0.4`, `home_speed=0.3`, `step_deg=2`, `step_mm=5`, `home`, `status` (공백 없이).
+     - 안전은 실물 구동과 같습니다: 관절 한계, 바닥(`tcp_z_min`) 아래로 안 감, 명령과 실제가 크게 벌어지면 멈춤(재동기).
+  - 키보드 조종과 실물 구동·점검은 같은 시리얼 포트를 쓰므로 동시에 못 켭니다(TUI가 막아요). 웹 런처에는 없습니다.
 - 짧게: `./tui.sh` 만 쳐도 돼요. Jetson 호스트처럼 LeRobot이 없으면 `air-pnp-jetson` 이미지로 위 compose 명령을 대신 실행해요(`--docker` 강제, `--host` 호스트 python 강제).
 - `tui` / `launcher` / `mask` 는 카메라·OMX가 안 꽂혀 있어도 시작해요(`/dev` 마운트). 나중에 꽂은 장치도 바로 보여요. `real` / `check` 는 `.env` 의 장치가 있어야 시작해요.
 
