@@ -30,6 +30,28 @@ ACT 백본(ResNet18) 가중치도 처음 한 번 `checkpoints/torch_home`에 받
 
 명령 프롬프트에서 색 이름(`빨강`, `red`, ...)이나 문장, `전부`를 입력합니다. `help`로 사용법, `q`로 종료.
 
+## 노트북(Windows) → Jetson: SSH 터미널 UI
+
+모니터 없이 노트북을 이더넷으로 직결하고 Windows Terminal/PowerShell의 `ssh`로 제어합니다.
+
+```bash
+ssh <user>@<jetson>                    # 노트북 → Jetson
+command -v tmux && tmux new -A -s pnp  # (권장) tmux가 있으면 그 안에서: SSH가 끊겨도 작업이 계속됩니다
+cd air-pnp
+docker compose -f deploy/jetson/docker-compose.yml run --rm tui
+```
+
+- 화면: 왼쪽 작업 목록(시뮬 · 마스킹 · 점검 motors/cameras/hsv/projection · 실물 dry-run), 오른쪽 로그, 아래 입력줄.
+  키: `↑↓` 선택, `Enter` 옵션 폼 열고 시작, `s` 중지, `i` 색 명령 입력(빨강, r, q …), `d` 장치, `?` 도움말, `q` 종료.
+- 마스킹은 영상 없이 색별 개수 · 중심 픽셀 · 픽셀 수 · fps를 텍스트로 갱신합니다.
+- 영상이 필요하면 화면에 나온 포트로 노트북에서 한 번 더 접속합니다: `ssh -L 8080:localhost:8080 <user>@<jetson>`
+  (시뮬 8080, 마스킹 8082 …) → 노트북 브라우저 `http://localhost:8080`.
+- TUI를 끝내면(`q`, Ctrl-C, SSH 끊김) TUI가 띄운 프로세스가 모두 정리됩니다. 계속 돌려야 하면 tmux 안에서 실행하세요
+  (`tmux`가 없으면 Jetson 관리자에게 설치 여부를 확인하세요. 다시 붙기: `tmux attach -t pnp`).
+- 실물 실제 구동은 TUI에서 시작하지 않습니다(안전). dry-run으로 확인한 뒤 4-b 명령으로 실행하세요.
+- 호스트에서 바로: `./tui.sh` (컨테이너 없이 같은 화면).
+- `tui` / `launcher` / `mask` 는 카메라·OMX가 안 꽂혀 있어도 시작해요(`/dev` 마운트). 나중에 꽂은 장치도 바로 보여요. `real` / `check` 는 `.env` 의 장치가 있어야 시작해요.
+
 ## 구성
 
 | 파일 | 내용 |
@@ -56,6 +78,11 @@ $C --calib-extrinsics --board-origin 0.15,-0.06 --board-yaw 0   # 테이블에 �
 $C --projection                 # 잡을 수 있는 반경 / 베이스를 overview에 그려 확인
 $C --hsv                        # 색 마스크 미리보기 (outputs/real_check/hsv_overlay.png)
 ```
+
+실시간 HSV 마스크 뷰어(브라우저에서 HSV 조정, `save yaml` → `outputs/live_mask/hsv.yaml`을 `configs/real.yaml`의 `env:`에 붙여넣기):
+`docker compose -f deploy/jetson/docker-compose.yml run --rm mask [--camera wrist] [--color red]` → 노트북 `ssh -L 8081:localhost:8081 <user>@<jetson>` → http://localhost:8081
+
+웹 런처(시뮬 · 마스킹 · real_check · `--real --dry-run`을 한 페이지에서 시작/중지/로그): `docker compose -f deploy/jetson/docker-compose.yml run --rm launcher` → 노트북 `ssh -L 8000:localhost:8000 <user>@<jetson>` → http://localhost:8000 (로컬은 `./launcher.sh`)
 
 채울 값과 이유는 `configs/real.yaml` 주석과 `framework/README.md`의 "실물 모드"에 있습니다.
 

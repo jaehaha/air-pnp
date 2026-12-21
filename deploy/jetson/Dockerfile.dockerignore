@@ -7,6 +7,8 @@
 !planning/
 !configs/
 !run_framework.sh
+!launcher.sh
+!tui.sh
 !deploy/jetson/entrypoint.sh
 # never, even inside allowed folders
 **/__pycache__

@@ -4,6 +4,13 @@
 #   docker compose -f deploy/jetson/docker-compose.yml run --rm sim              # simulation, web viewer :8080
 #   docker compose -f deploy/jetson/docker-compose.yml run --rm real             # real OMX (asks before moving)
 #   docker compose -f deploy/jetson/docker-compose.yml run --rm real --dry-run   # torque off, commands printed
+# launcher / tui / mask bind-mount /dev with cgroup rules (video4linux 81, ttyACM 166, ttyUSB 188): they start
+# with no camera or OMX plugged in and see devices plugged in later (/dev/serial/by-id, /dev/v4l/by-id too).
+x-hotplug-rules: &hotplug_rules
+  - "c 81:* rmw"
+  - "c 166:* rmw"
+  - "c 188:* rmw"
+
 x-common: &common
   image: air-pnp-jetson:latest       # one image; only `sim` builds it (3 parallel builds crash BuildKit on the Jetson)
   pull_policy: never
@@ -50,6 +57,51 @@ services:
       - "${OMX_PORT:-/dev/ttyACM0}:${OMX_PORT:-/dev/ttyACM0}"
       - "${OVERVIEW_CAM:-/dev/video0}:${OVERVIEW_CAM:-/dev/video0}"
       - "${WRIST_CAM:-/dev/video2}:${WRIST_CAM:-/dev/video2}"
+    group_add: [dialout, video]
+
+  mask:                              # live HSV mask viewer, MJPEG on 127.0.0.1:8081 (run --rm mask --camera wrist)
+    <<: *common
+    entrypoint: ["python3", "-m", "framework.live_mask", "--web"]
+    command: []
+    volumes:                         # x-common volumes + /dev (devices optional)
+      - ckpt:/app/checkpoints
+      - hf-cache:/cache/huggingface
+      - ../../configs/real.yaml:/app/configs/real.yaml
+      - ../../outputs:/app/outputs
+      - /dev:/dev
+    device_cgroup_rules: *hotplug_rules
+    group_add: [video]
+
+  launcher:                          # web launcher for all of the above, 127.0.0.1:8000 (ssh -L 8000:localhost:8000)
+    <<: *common
+    entrypoint: ["/app/deploy/jetson/entrypoint.sh", "launcher"]
+    command: []
+    volumes:                         # x-common volumes + /dev (devices optional)
+      - ckpt:/app/checkpoints
+      - hf-cache:/cache/huggingface
+      - ../../configs/real.yaml:/app/configs/real.yaml
+      - ../../outputs:/app/outputs
+      - /dev:/dev
+    device_cgroup_rules: *hotplug_rules
+    group_add: [dialout, video]
+
+  tui:                               # SSH terminal UI (curses) for all of the above: run --rm tui (needs a tty)
+    <<: *common
+    entrypoint: ["/app/deploy/jetson/entrypoint.sh", "tui"]
+    command: []
+    stdin_open: true
+    tty: true
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+      TERM: ${TERM:-xterm-256color}
+    volumes:                         # x-common volumes + /dev (devices optional)
+      - ckpt:/app/checkpoints
+      - hf-cache:/cache/huggingface
+      - ../../configs/real.yaml:/app/configs/real.yaml
+      - ../../outputs:/app/outputs
+      - /dev:/dev
+    device_cgroup_rules: *hotplug_rules
     group_add: [dialout, video]
 
 volumes:

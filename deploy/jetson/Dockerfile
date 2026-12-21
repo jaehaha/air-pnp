@@ -13,6 +13,7 @@ ARG JETSON_PIP_INDEX=https://pypi.jetson-ai-lab.io/jp6/cu128
 ARG INSTALL_MUJOCO=1
 
 ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONUNBUFFERED=1 \
@@ -72,9 +73,10 @@ COPY framework /app/framework
 COPY perception /app/perception
 COPY planning /app/planning
 COPY configs /app/configs
-COPY run_framework.sh /app/run_framework.sh
+COPY run_framework.sh launcher.sh tui.sh /app/
 COPY deploy/jetson/entrypoint.sh /app/deploy/jetson/entrypoint.sh
-RUN chmod +x /app/run_framework.sh /app/deploy/jetson/entrypoint.sh \
+RUN chmod +x /app/run_framework.sh /app/launcher.sh /app/tui.sh /app/deploy/jetson/entrypoint.sh \
+    && python3 -c "import curses, locale; print('curses', curses.version)" \
     && test ! -e /app/private && test ! -e /app/data && test ! -e /app/checkpoints
 
 # checkpoints/act and the HF cache live in volumes (docker-compose.yml); HF_TOKEN only at run time (.env)

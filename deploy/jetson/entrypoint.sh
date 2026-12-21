@@ -33,4 +33,12 @@ if [ "${#missing[@]}" -gt 0 ]; then
   done
 fi
 unset HF_TOKEN                       # not needed past this point
+if [ "${1:-}" = "launcher" ]; then   # web launcher (compose service `launcher`): ./launcher.sh [--port N]
+  shift
+  exec ./launcher.sh "$@"
+fi
+if [ "${1:-}" = "tui" ]; then        # SSH terminal UI (compose service `tui`, needs a tty): ./tui.sh
+  shift
+  exec ./tui.sh "$@"
+fi
 exec ./run_framework.sh "$@"

@@ -13,3 +13,4 @@ MUJOCO_LOG.TXT
 *.log
 policy/runs/
 train_monitor/
+files/
