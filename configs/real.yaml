@@ -6,7 +6,7 @@
 hardware:
   port: /dev/ttyACM0             # REQUIRED: OMX U2D2 / OpenRB 시리얼 포트 (docker-compose devices와 같게)
   robot_id: omx_follower         # LeRobot 캘리브레이션 파일 이름 (~/.cache/huggingface/lerobot/calibration/robots/omx_follower/<id>.json)
-  allow_factory_calibration: false   # true: 캘리브레이션 파일이 모터와 다르면 LeRobot OMX 공장 기본값(homing 0, range 0..4095)을 모터에 씀
+  allow_factory_calibration: true   # true: 캘리브레이션 파일이 모터와 다르면 LeRobot OMX 공장 기본값(homing 0, range 0..4095)을 모터에 씀
   current_unit_mA: 1.0           # Present_Current 1 단위 = mA (XL330: 1 mA)
   torque_off_on_exit: false      # false(권장): 종료 시 현재 자세를 토크로 유지. true: 토크 끔(팔이 처짐 — 홈 자세에서만 권장)
 
