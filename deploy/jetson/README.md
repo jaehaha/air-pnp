@@ -60,7 +60,7 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
   - 실물 구동 중 TUI를 끝내거나 SSH가 끊기면(tmux 밖): SIGINT → 홈 복귀 질문에 자동으로 `n` → 자세 유지·토크 유지로 종료.
   - 실물 구동 중 입력줄에는 공백 없는 명령만 쓰세요(빨강, red, r, q): `Space`는 항상 정지 키입니다.
   - 웹 런처에는 실물 구동이 없습니다(정지 키가 네트워크·브라우저를 거치지 않도록 TUI에서만).
-- 호스트에서 바로: `./tui.sh` (컨테이너 없이 같은 화면).
+- 짧게: `./tui.sh` 만 쳐도 돼요. Jetson 호스트처럼 LeRobot이 없으면 `air-pnp-jetson` 이미지로 위 compose 명령을 대신 실행해요(`--docker` 강제, `--host` 호스트 python 강제).
 - `tui` / `launcher` / `mask` 는 카메라·OMX가 안 꽂혀 있어도 시작해요(`/dev` 마운트). 나중에 꽂은 장치도 바로 보여요. `real` / `check` 는 `.env` 의 장치가 있어야 시작해요.
 
 ## 구성
