@@ -139,6 +139,22 @@ def _stdin(f):
         sys.stdin = old
 
 
+class TestCameraItem(unittest.TestCase):
+    def test_metadata_hidden_and_together_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            w, cfg, stdin = _wizard(tmp, ["1", "1", "", "", "2", "", "", "q", "q"])
+            w.dev.together_ok = False                                  # the second camera gets 0 frames
+            with contextlib.redirect_stdout(io.StringIO()) as out, _stdin(stdin):
+                w.run()
+            log = out.getvalue()
+            self.assertIn("fake:meta: (메타데이터 노드, 영상 아님", log)
+            self.assertNotIn("3) fake:meta", log)                     # not a numbered choice
+            self.assertIn("✗ 동시 열기", log)
+            self.assertIn("USB 컨트롤러", log)
+            self.assertEqual(w.updates[("cameras", "wrist")]["index_or_path"], "fake:wrist")
+
+
 class TestBuilder(unittest.TestCase):
     def test_config_job(self):
         cmd, _, _ = procs.build("config", {"backend": "sim", "seed": "3"})

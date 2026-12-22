@@ -36,7 +36,9 @@ class TestConnectionCheck(unittest.TestCase):
             tmp = Path(d)
             args = argparse.Namespace(real_config=str(_nodev_config(tmp)), port=None, camera=None,
                                       no_policy_load=True, out_root=str(tmp / "cc"))
-            with contextlib.redirect_stdout(io.StringIO()):
+            from unittest import mock
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch("framework.real.vdev.nodes", return_value=[]):   # never touch real /dev/video*
                 code = Check(args).run()
             self.assertEqual(code, 1)                                  # missing port / cameras = FAIL
             out = tmp / "cc"                      # results are written straight here (overwritten every run)

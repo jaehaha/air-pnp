@@ -496,20 +496,27 @@ class Check:
 
     # ------------------------------------------------------------------ 6 cameras
     def s_cameras(self, s: Step):
-        byid = sorted(glob.glob("/dev/v4l/by-id/*"))
-        s.row("/dev/v4l/by-id", "PASS" if byid else "WARN",
-              "; ".join(f"{Path(p).name} → {os.path.realpath(p)}" for p in byid) or "없음")
-        from ..procs import video_devices
-        vids = video_devices()
-        s.row("/dev/video*", "PASS" if vids else "WARN",
-              "; ".join(f"{d['path']} {d['name']}{'' if d['capture'] else ' (메타)'}"
-                        + (f" [사용 중 PID {','.join(str(h['pid']) for h in d['holders'])}]" if d["holders"] else "")
-                        for d in vids) or "없음")
+        from ..procs import holders
+        from . import vdev
+        ns = vdev.nodes()
+        cams = [x for x in ns if x["capture"]]
+        meta = [x for x in ns if not x["capture"]]             # not an error: each UVC camera has one
+        s.row("영상 카메라", "PASS" if cams else "WARN",
+              ("; ".join(vdev.describe(x) + f" → 고정 이름 {x['stable']} ({x['stable_why']})"
+                         + (f" [사용 중 PID {','.join(str(h['pid']) for h in hs)}]" if (hs := holders(x["dev"])) else "")
+                         for x in cams) or "없음")
+              + (f" · 목록 제외: {', '.join(x['dev'] for x in meta)} ({vdev.META_NOTE})" if meta else ""))
         if self.rc is None:
             s.skip("설정(real.yaml)을 읽지 못함")
         if "cv2" not in self.mods:
             s.skip("cv2 import 실패")
+        good = {}
         for name, c in self.rc.cameras.items():
+            x = vdev.find(c.get("index_or_path"), ns)
+            if x is not None and not x["capture"]:
+                s.row(name, "FAIL", f"{c.get('index_or_path')}: {vdev.META_NOTE} ({x['why_meta']}). 같은 카메라의 "
+                                    f"video-index0 쪽을 쓰세요 (Config › 카메라 지정)")
+                continue
             res = {}
             router = sys.stdout
             parent_buf = router.bufs.get(threading.get_ident()) if isinstance(router, _Router) else None
@@ -534,10 +541,23 @@ class Check:
                 st = st if fps_ok else max(st, "WARN", key=RANK.get)
                 if "lerobot_err" in res:
                     st = "FAIL"
+                if "lerobot_err" not in res:
+                    good[name] = c
+                if x is not None and str(c.get("index_or_path")) != x["stable"]:
+                    res["via"] += f"; 고정 이름 아님 → {x['stable']} 권장 (Config)"
                 s.row(name, st, f"{c.get('index_or_path')} → {got[0]}x{got[1]} (설정 {want[0]}x{want[1]}), "
                                 f"{res['fps']:.1f} fps (설정 {c.get('fps')}), {res['via']}, 저장 {res['png']}"
                       + (f" — LeRobot으로는 실패: {res['lerobot_err']} (실물 구동은 LeRobot을 씀: 크기/fps/fourcc 설정 확인)"
                          if "lerobot_err" in res else ""))
+
+        if len(good) >= 2:                                     # the run opens both: one USB2 bus is often too little
+            N = 20
+            paths = {n: str(c.get("index_or_path")) for n, c in good.items()}
+            c0 = next(iter(good.values()))
+            r = vdev.open_together(paths, N, int(c0.get("width") or 640), int(c0.get("height") or 480),
+                                   c0.get("fourcc") or "", timeout=10.0)
+            ok, line = vdev.together_report(paths, r, N, ns)
+            s.row("동시 열기", "PASS" if ok else "FAIL", line)
 
     def _camera(self, name, c, res):
         """LeRobot OpenCVCamera (what the run uses); if that fails, plain cv2.VideoCapture tells "device dead" from

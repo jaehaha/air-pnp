@@ -71,10 +71,12 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
   | 3 | 시리얼 | `/dev/serial/by-id`, 설정 포트의 존재·권한, 다른 프로세스가 쓰는지, 열기 |
   | 4 | 모터 버스 | ID 11–16 ping·모델, 위치(raw)·토크·온도·전압·전류·하드웨어 오류 |
   | 5 | 캘리브레이션 | LeRobot 캘리브레이션 파일 ↔ 모터 값 일치, 현재 자세 → sim 관절 → TCP, 홈과의 차이 |
-  | 6 | 카메라 | `/dev/v4l/by-id`, `/dev/video*`, overview / wrist 열기, 실제 해상도·fps, 프레임 저장 |
+  | 6 | 카메라 | 영상 노드(메타데이터 노드 video-index1은 제외), 고정 이름(by-id / by-path)과 USB Bus, overview / wrist 열기, 실제 해상도·fps, 프레임 저장, 두 카메라 동시 열기(각 20프레임) |
   | 7 | 인식(HSV) | 각 프레임의 큐브·그릇 HSV 검출 (오버레이·마스크 PNG) |
   | 8 | 보정 투영 | overview K / T가 있으면 닿는 반경·베이스 투영 이미지, 없으면 SKIP |
   | 9 | 체크포인트 | 정책 4개 파일 존재 + 로드(GPU가 있으면 GPU; 폼에서 `정책 로드까지 = no`면 파일만) |
+
+  두 카메라를 따로 열면 되는데 동시에 열면 한쪽이 0프레임이면(6단계 '동시 열기' FAIL): 같은 USB 컨트롤러의 대역폭이 부족한 거예요. 한 카메라를 다른 USB 컨트롤러 포트로 옮기세요(`lsusb -t`로 Bus 확인).
 
   결과: `outputs/connection_check/`에 바로 저장됩니다(실행할 때마다 이전 결과를 지우고 덮어씀).
   - `summary.txt`: PASS / WARN / FAIL / SKIP 표
@@ -93,7 +95,7 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
 
     | # | 항목 | real.yaml 키 | 방법 |
     |---|---|---|---|
-    | 1 | 카메라 지정 | `cameras.overview / wrist` | `/dev/v4l/by-id` 카메라마다 스냅샷 PNG를 찍고(`outputs/config_wizard/snapshots/`) 번호로 고릅니다. 해상도와 MJPG도 정합니다. by-id 경로로 저장돼요 |
+    | 1 | 카메라 지정 | `cameras.overview / wrist` | 영상 카메라마다 스냅샷 PNG를 찍고(`outputs/config_wizard/snapshots/`) 번호로 고릅니다(메타데이터 노드는 번호 없이 회색으로). 해상도와 MJPG도 정합니다. 고정 이름으로 저장돼요: 시리얼이 유일하면 by-id, 시리얼이 같은 카메라가 둘이거나 by-id가 없으면 by-path(USB 포트 기준: 포트를 바꿔 꽂으면 다시 지정). 끝에 두 카메라 동시 열기 검사를 해요 |
     | 2 | 시리얼 포트 | `hardware.port` | `/dev/serial/by-id` 경로로 바꿉니다(USB를 다시 꽂아도 같은 이름) |
     | 3 | 그리퍼 열림/닫힘 % | `joints.gripper_open_pct / closed_pct` | A(기본): 토크를 끄고 손으로 끝까지 열고 Enter, 끝까지 닫고 Enter. B: 그리퍼만 토크를 켜고(전류 제한) 천천히 양 끝까지 움직여 잽니다(`yes` 확인 필요) |
     | 4 | 잡기 전류 | `grasp.current_min_mA` | 그리퍼만 토크를 켜서 빈손으로 닫고, 큐브를 쥐고 닫습니다. 두 전류의 가운데 값을 제안해요(`yes` 확인 필요) |

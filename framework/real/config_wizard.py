@@ -48,6 +48,7 @@ import numpy as np
 import yaml
 
 from .config import DEFAULT_REAL_CONFIG, ROOT, RealConfigError, load_real_config
+from .vdev import META_NOTE
 
 OUT = ROOT / "outputs" / "config_wizard"
 DEFAULT_HOME = [0.0, -1.0, 0.6, 1.2, 0.0]
@@ -290,8 +291,13 @@ class Dev:
     def hand(self, what: str, **kw):
         """Emulated backends: what the person does by hand (real arm: nothing)."""
 
-    def cameras(self) -> list[tuple[str, str]]:
+    def cameras(self) -> list[dict]:
+        """vdev.nodes() style: every video node (capture or metadata) with its stable path."""
         return []
+
+    def together(self, cams: dict, n: int, w: int, h: int, fourcc: str) -> dict:
+        """vdev.open_together: every camera open at once, n frames each."""
+        return {k: {"frames": n, "fps": 30.0, "err": None} for k in cams}
 
     def snapshot(self, path: str, w: int, h: int, fourcc: str) -> tuple[np.ndarray, dict]:
         raise NotImplementedError
@@ -393,20 +399,16 @@ class OmxDev(Dev):
                 self.g_cur0 = None
 
     def cameras(self):
-        out, seen = [], set()
-        for p in sorted(glob.glob("/dev/v4l/by-id/*")):
-            if not p.endswith("-video-index0"):
-                continue
-            tgt = os.path.realpath(p)
-            seen.add(tgt)
-            out.append((p, tgt))
-        for p in sorted(glob.glob("/dev/video*"), key=lambda s: int(re.sub(r"\D", "", s) or 0)):
-            if p not in seen and not os.path.realpath(p) in seen:
-                out.append((p, "(by-id 없음)"))
-        return out
+        from . import vdev
+        return vdev.nodes()
+
+    def together(self, cams, n, w, h, fourcc):
+        from . import vdev
+        return vdev.open_together(cams, n, w, h, fourcc, timeout=10.0)
 
     def snapshot(self, path, w, h, fourcc):
-        return _cv2_snapshot(path, w, h, fourcc)
+        from . import vdev
+        return vdev.call_timeout(_cv2_snapshot, 8.0, path, w, h, fourcc)
 
     def serial_ports(self):
         return [(p, os.path.realpath(p)) for p in sorted(glob.glob("/dev/serial/by-id/*"))]
@@ -472,6 +474,7 @@ class EmuDev(Dev):
         self.cube = False
         self.frames, self.K, self.T = frames, K, T
         self.board = None
+        self.together_ok = True                                 # tests: False = the second camera gets 0 frames
 
     def describe(self):
         return [f"{self.name}: 에뮬레이션 (숨은 보정값: sign {self.true_sign.astype(int).tolist()}, offset "
@@ -565,7 +568,15 @@ class EmuDev(Dev):
             p = np.array([origin[0], origin[1], 0.0]) + Rz @ (p - w[i0])
 
     def cameras(self):
-        return [(f"{self.name}:overview", "에뮬레이션"), (f"{self.name}:wrist", "에뮬레이션")]
+        return [{"dev": f"{self.name}:{c}", "name": "에뮬레이션", "capture": True, "why_meta": "", "usb": {},
+                 "stable": f"{self.name}:{c}", "stable_why": "에뮬레이션", "dup_serial": False}
+                for c in ("overview", "wrist")] + [
+                {"dev": f"{self.name}:meta", "name": "에뮬레이션", "capture": False, "why_meta": "video-index1 (UVC 메타데이터)",
+                 "usb": {}, "stable": f"{self.name}:meta", "stable_why": "", "dup_serial": False}]
+
+    def together(self, cams, n, w, h, fourcc):
+        return {k: {"frames": n if (self.together_ok or k == next(iter(cams))) else 0, "fps": 30.0, "err": None}
+                for k in cams}
 
     def snapshot(self, path, w, h, fourcc):
         cam = path.split(":", 1)[1] if ":" in path else path
@@ -1017,22 +1028,29 @@ class Wizard:
 
     # ================================================================== items
     def it_cameras(self):
+        from . import vdev
         dev = self.need_dev()
-        cams = dev.cameras()
+        ns = dev.cameras()
+        cams = [x for x in ns if x["capture"]]
+        meta = [x for x in ns if not x["capture"]]
         if not cams:
-            raise RuntimeError("카메라가 없어요 (/dev/v4l/by-id, /dev/video*): USB 연결 / docker /dev 마운트 확인")
+            raise RuntimeError("영상 카메라가 없어요 (/dev/video*): USB 연결 / docker /dev 마운트 확인")
         print("[config] 카메라마다 스냅샷을 찍어요 (640x480 MJPG). 이미지를 열어 어느 카메라인지 보세요:", flush=True)
         shots = []
-        for k, (path, info) in enumerate(cams, 1):
+        for k, x in enumerate(cams, 1):
+            head = f"  {k}) {vdev.describe(x) if not dev.emulated else x['dev']}\n       저장할 이름: {x['stable']}  ({x['stable_why']})"
             try:
-                rgb, inf = dev.snapshot(path, 640, 480, "MJPG")
+                rgb, inf = dev.snapshot(x["stable"], 640, 480, "MJPG")
                 img = self.save_img(f"snapshots/cam{k}.png", rgb)
-                shots.append((path, img))
-                print(f"  {k}) {path}  → {info}  {inf['w']}x{inf['h']} {inf['fourcc']} {inf['fps']} fps", flush=True)
+                shots.append((x["stable"], img))
+                print(f"{head}\n       {inf['w']}x{inf['h']} {inf['fourcc']} {inf['fps']} fps", flush=True)
             except Exception as e:                               # noqa: BLE001
-                shots.append((path, None))
-                print(f"  {k}) {path}  → {info}  ✗ {e}", flush=True)
-        self.note("cameras", found=[{"path": p, "snapshot": s} for p, s in shots])
+                shots.append((x["stable"], None))
+                print(f"{head}\n       ✗ {e}", flush=True)
+        for x in meta:                                           # not errors: listed once, no number
+            print(f"     · {x['dev']}: ({META_NOTE}: {x['why_meta']})", flush=True)
+        self.note("cameras", found=[{"path": p, "snapshot": s} for p, s in shots],
+                  nodes=[{k: v for k, v in x.items()} for x in ns])
         upd = {}
         for name in ("overview", "wrist"):
             cur = self.get(("cameras", name)) or {}
@@ -1042,7 +1060,10 @@ class Wizard:
             if not t.isdigit() or not 1 <= int(t) <= len(cams):
                 print(f"[config] 번호가 아니에요: {t!r} → 유지", flush=True)
                 continue
-            path = cams[int(t) - 1][0]
+            x = cams[int(t) - 1]
+            path = x["stable"]
+            if x["stable_why"].startswith("by-path"):
+                print(f"[config] {name}: {x['stable_why']}", flush=True)
             res = self.ask(f"[config] {name} 해상도 (Enter = {cur.get('width', 640)}x{cur.get('height', 480)}, 예: 1280x720)> ")
             w, h = (int(v) for v in res.lower().split("x")) if res else (int(cur.get("width", 640)), int(cur.get("height", 480)))
             fcc = self.ask(f"[config] {name} 픽셀 형식 (Enter = MJPG, 예: YUYV)> ") or "MJPG"
@@ -1062,7 +1083,18 @@ class Wizard:
             new = dict(cur, index_or_path=path, width=inf["w"], height=inf["h"], fourcc=fcc)
             new.setdefault("fps", 30)
             upd[("cameras", name)] = new
-            self.note("cameras", **{name: {"path": path, **inf}})
+            self.note("cameras", **{name: {"path": path, "why": x["stable_why"], **inf}})
+        # both at once (the run opens both): one USB2 bus is often too little for two cameras
+        both = {n: (upd.get(("cameras", n)) or self.get(("cameras", n)) or {}) for n in ("overview", "wrist")}
+        paths = {n: str(c.get("index_or_path")) for n, c in both.items() if c.get("index_or_path") is not None}
+        if len(paths) == 2 and len(set(paths.values())) == 2:
+            c0 = both["overview"]
+            N = 20
+            print(f"[config] 두 카메라 동시 열기 + 각 {N}프레임 읽기…", flush=True)
+            r = dev.together(paths, N, int(c0.get("width", 640)), int(c0.get("height", 480)), c0.get("fourcc") or "MJPG")
+            ok, line = vdev.together_report(paths, r, N, ns if not dev.emulated else [])
+            print(f"[config] {'✓' if ok else '✗'} 동시 열기: {line}", flush=True)
+            self.note("cameras", together={"ok": ok, "result": r, "line": line})
         if not upd:
             raise Back()
         self.propose(upd)
