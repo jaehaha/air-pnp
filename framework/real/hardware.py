@@ -17,7 +17,7 @@ class Hardware:
     name = "base"
     realtime = True                    # RealEnv paces steps to the control rate (False: SimHardware steps physics)
 
-    def connect(self, torque: bool, cameras: bool = True):
+    def connect(self, torque: bool, cameras: bool = True, read_only: bool = False):
         ...
 
     def diagnose(self) -> list[dict]:
@@ -82,15 +82,38 @@ class OmxHardware(Hardware):
                         "error": g["Hardware_Error_Status"]})
         return out
 
-    def connect(self, torque: bool, cameras: bool = True):
+    def open_cameras(self, names=None):
+        """LeRobot OpenCV cameras of configs/real.yaml (names: a subset, e.g. ["overview"])."""
         try:
             from lerobot.cameras.opencv import OpenCVCamera, OpenCVCameraConfig
+        except ImportError as e:
+            raise RuntimeError(f"LeRobot(opencv camera)를 import 하지 못했어요: {e}") from e
+        for name, c in self.rc.cameras.items():
+            if (names is not None and name not in names) or name in self.cams:
+                continue
+            cfg = OpenCVCameraConfig(index_or_path=c["index_or_path"], fps=c.get("fps", 30), width=c.get("width"),
+                                     height=c.get("height"), **({"fourcc": c["fourcc"]} if c.get("fourcc") else {}))
+            cam = OpenCVCamera(cfg)
+            cam.connect()
+            self.cams[name] = cam
+
+    def connect(self, torque: bool, cameras: bool = True, read_only: bool = False):
+        """read_only: open the bus (handshake) and the cameras only: nothing is written to the motors (torque, modes,
+        goal and calibration stay as they are; perception-only stages, --dry-run of a stage)."""
+        try:
             from lerobot.motors.dynamixel import OperatingMode
         except ImportError as e:
-            raise RuntimeError(f"LeRobot(omx_follower, dynamixel, opencv)를 import 하지 못했어요: {e}") from e
+            raise RuntimeError(f"LeRobot(omx_follower, dynamixel)를 import 하지 못했어요: {e}") from e
         rc = self.rc
         if self.robot is None:
             self.open_bus()
+        if read_only:
+            if not self.robot.bus.is_calibrated:
+                print(f"[경고] 모터 캘리브레이션이 LeRobot 파일({self.robot.calibration_fpath})과 달라요: 읽기 전용이라 "
+                      f"고치지 않아요 (관절 값이 틀릴 수 있음)", flush=True)
+            if cameras:
+                self.open_cameras(cameras if isinstance(cameras, (list, tuple)) else None)
+            return
         bus = self.robot.bus
         bus.disable_torque()                            # everything below with torque off
         if not bus.is_calibrated:
@@ -112,12 +135,8 @@ class OmxHardware(Hardware):
         bus.sync_write("Goal_Position", bus.sync_read("Present_Position"))
         if torque:
             bus.enable_torque()
-        for name, c in (rc.cameras.items() if cameras else ()):
-            cfg = OpenCVCameraConfig(index_or_path=c["index_or_path"], fps=c.get("fps", 30), width=c.get("width"),
-                                     height=c.get("height"), **({"fourcc": c["fourcc"]} if c.get("fourcc") else {}))
-            cam = OpenCVCamera(cfg)
-            cam.connect()
-            self.cams[name] = cam
+        if cameras:
+            self.open_cameras(cameras if isinstance(cameras, (list, tuple)) else None)
 
     def read(self) -> dict:
         bus, rc = self.robot.bus, self.rc

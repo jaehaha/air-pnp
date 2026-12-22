@@ -44,6 +44,7 @@ class RealEnv:
 
     def __init__(self, cfg, rc, hw: Hardware, dry_run: bool = False, say=print, log_every: int = 15):
         self.cfg, self.rc, self.hw, self.dry_run, self.say = cfg, rc, hw, dry_run, say
+        self.read_only = False
         self.robot = get_robot(cfg.robot.name)
         self.home_q = np.array(cfg.robot.home_q if cfg.robot.home_q is not None else self.robot.home_q, float)
         self.control_hz = int(cfg.sim.control_hz)
@@ -69,9 +70,17 @@ class RealEnv:
         self._t_next = None
 
     # ------------------------------------------------------------------ connect / state
-    def connect(self):
-        self.hw.connect(torque=not self.dry_run)
+    def connect(self, read_only: bool = False, cameras=True):
+        """read_only: nothing is ever written to the motors (bus + cameras only; step() refuses to write, close()
+        leaves the torque as it was). cameras: True, False or a list of camera names."""
+        self.read_only = read_only
+        if read_only:
+            self.dry_run = True
+        self.hw.connect(torque=not self.dry_run, cameras=cameras, read_only=read_only)
         self._read()
+        if read_only and (self.rc.overview.K is None or self.rc.overview.T is None):
+            self._ov_K = self._ov_T = self.overview_cam_pos = None      # perception stage before the calibration
+            return self
         self._ov_K = self.camera_intrinsics("overview")
         self._ov_T = self.camera_extrinsics("overview")
         self.overview_cam_pos = -self._ov_T[:3, :3].T @ self._ov_T[:3, 3]
@@ -253,11 +262,11 @@ class RealEnv:
         """Command the measured pose (Ctrl-C / errors): stop where the arm is."""
         self._read()
         self._last_cmd, self._last_grip = None, None
-        if not self.dry_run:
+        if not self.dry_run and not self.read_only:
             self.hw.write(self.rc.q_to_deg(self._q), self.rc.grip_to_pct(self._g, self.grip_open, self.grip_closed))
 
     def close(self):
-        self.hw.close(torque_off=self.rc.torque_off_on_exit)
+        self.hw.close(torque_off=self.rc.torque_off_on_exit and not self.read_only)
 
     # ------------------------------------------------------------------ cameras
     def _calib(self, camera):

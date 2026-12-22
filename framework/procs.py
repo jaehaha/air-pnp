@@ -6,7 +6,9 @@ stop(): 'q' on stdin when a REPL sits at its prompt, else SIGINT -> SIGTERM -> S
 Devices: /dev/video* (+ /sys names) and serial ports, with the processes that hold them (never killed).
 build(kind, options): validated argv for sim / mask / check / real (--dry-run) / real_run (the real robot: only the
 TUI offers it, behind a typed 'yes'; stop = SIGINT first, see Job.interrupt / Job._stop_real_run) / motor_check and
-teleop (framework.real.teleop: read-only connection check; keyboard jog + home, TUI only, teleop behind 'yes')."""
+teleop (framework.real.teleop: read-only connection check; keyboard jog + home, TUI only, teleop behind 'yes') /
+conncheck (framework.real.conncheck: every check in one read-only run) / stage (framework.real.stage: one stage of
+the real pipeline; moving stages behind 'yes' in the TUI, stopped like real_run)."""
 from __future__ import annotations
 
 import collections
@@ -30,6 +32,11 @@ COLORS = ["all", "red", "orange", "yellow", "green", "blue", "purple", "bowl"]
 SIM_CAMERAS = ["overview", "topdown", "wrist", "free"]
 CHECK_ACTIONS = ["motors", "cameras", "hsv", "projection"]
 BACKENDS = ["omx", "sim", "fake"]
+CUBE_COLORS = ["red", "orange", "yellow", "green", "blue", "purple"]
+STAGES = ["perceive", "home", "gripper_open", "gripper_close", "mv_to_cube", "grasp", "verify", "mv_to_bowl", "place",
+          "pipeline"]                                # = framework.real.stage.STAGES (no import: that pulls in numpy)
+MOVING_STAGES = set(STAGES) - {"perceive"}
+INTERRUPT_FIRST = {"real_run", "stage"}             # stop = SIGINT first (hold the pose), questions answered 'n'
 PORT_RE = re.compile(r"(?:localhost|127\.0\.0\.1):(\d{2,5})")
 LOG_LINES = 2000                                   # long tracebacks stay whole
 TELEOP_PARAMS = {"jog_speed": (0.05, 3.0), "home_speed": (0.05, 3.0), "step_deg": (0.5, 15.0), "step_mm": (1.0, 50.0)}
@@ -147,13 +154,17 @@ class Job:
 
     def _stop_real_run(self):
         """Unattended stop of the real run (TUI quit / SSH drop): SIGINT first (hold the pose), answer 'n' to
-        "go home?" (never move without a person watching), then escalate."""
+        "go home?" (never move without a person watching), then escalate. Also the stages (framework.real.stage)."""
         p = self.proc
         self.interrupt()
+
+        def asking():
+            return self.partial.rstrip().endswith(("[Y/n]", "[y/N]"))
+
         end = time.time() + 10
-        while time.time() < end and p.poll() is None and not self.partial.rstrip().endswith("[Y/n]"):
+        while time.time() < end and p.poll() is None and not asking():
             time.sleep(0.1)
-        if p.poll() is None and self.partial.rstrip().endswith("[Y/n]"):
+        if p.poll() is None and asking():
             try:
                 self.send("n")
             except (OSError, RuntimeError):
@@ -176,7 +187,7 @@ class Job:
         p = self.proc
         if p is None or p.poll() is not None:
             return
-        if self.kind == "real_run":
+        if self.kind in INTERRUPT_FIRST:
             return self._stop_real_run()
         if self.kind in QUIT_FIRST and self.partial.rstrip().endswith(">"):     # idle at "색/명령> "
             try:
@@ -364,6 +375,8 @@ def build(kind: str, o: dict, jobs=(), reserved=()) -> tuple[list[str], dict, di
             # the real run: TUI only, after its 'yes' modal. Never --yes: the "move home?" question stays a second,
             # separate confirmation, answered on the TUI input line (--confirm-stdin)
             cmd = ["./run_framework.sh", "--real", "--confirm-stdin", "--backend", backend, "--no-viewer"]
+            if str(o.get("dry_run", "no")) == "yes":
+                cmd.insert(2, "--dry-run")
         if backend == "fake":
             cmd += ["--fake-frames", _path(o.get("frames", ""), "fake frames (.npz)")]
         if str(o.get("seed", "")).strip():
@@ -389,4 +402,34 @@ def build(kind: str, o: dict, jobs=(), reserved=()) -> tuple[list[str], dict, di
                     raise ValueError(f"{k}: {lo:g}..{hi:g}")
                 cmd += [f"--{k.replace('_', '-')}", f"{x:g}"]
         return cmd, {}, {"MUJOCO_GL": os.environ.get("MUJOCO_GL", "egl"), "OMP_NUM_THREADS": "2"}
+    if kind == "conncheck":                                # read-only: everything in one run (TUI '연결 확인')
+        cmd = [PY, "-m", "framework.real.conncheck"]
+        if str(o.get("policy_load", "yes")) == "no":
+            cmd.append("--no-policy-load")
+        return cmd, {}, {"OMP_NUM_THREADS": "2", "TORCH_HOME": str(ROOT / "checkpoints" / "torch_home")}
+    if kind == "stage":                                    # framework.real.stage (TUI only)
+        st = o.get("stage")
+        if st not in STAGES:
+            raise ValueError(f"stage: {st}")
+        backend = o.get("backend", "omx")
+        if backend not in BACKENDS:
+            raise ValueError(f"backend: {backend}")
+        color = o.get("color", "red")
+        if color not in CUBE_COLORS:
+            raise ValueError(f"color: {color}")
+        cmd = [PY, "-m", "framework.real.stage", st, "--backend", backend, "--color", color, "--confirm-stdin"]
+        if str(o.get("dry_run", "no")) == "yes":
+            cmd.append("--dry-run")
+        if o.get("camera") in ("overview", "wrist", "both"):
+            cmd += ["--camera", o["camera"]]
+        if o.get("prep") in ("auto", "yes", "no"):
+            cmd += ["--prep", o["prep"]]
+        if o.get("policy") in ("act", "scripted"):
+            cmd += ["--policy-mode", o["policy"]]
+        if backend == "sim" and str(o.get("seed", "")).strip():
+            cmd += ["--seed", str(_int(o["seed"], "seed", 0))]
+        if backend == "fake":
+            cmd += ["--fake-frames", _path(o.get("frames", ""), "fake frames (.npz)")]
+        return cmd, {"stage": st}, {"MUJOCO_GL": os.environ.get("MUJOCO_GL", "egl"), "OMP_NUM_THREADS": "2",
+                                    "TORCH_HOME": str(ROOT / "checkpoints" / "torch_home")}
     raise ValueError(f"unknown job {kind}")

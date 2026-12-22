@@ -41,8 +41,15 @@ cd air-pnp
 docker compose -f deploy/jetson/docker-compose.yml run --rm tui
 ```
 
-- 화면: 왼쪽 작업 목록(시뮬 · 마스킹 · 점검 motors/cameras/hsv/projection · 실물 dry-run · 실물 구동 · 모터 연결 확인 · 키보드 조종), 오른쪽 로그,
-  아래 입력줄. 키: `↑↓` 선택, `Enter` 옵션 폼 열고 시작, `s` 중지, `i` 색 명령·y/n 입력(빨강, r, q …), `d` 장치,
+- 화면: 왼쪽 작업 목록(그룹별), 오른쪽 로그(+ 표·패널), 아래 입력줄.
+  - **점검**: 연결 확인 (전부)
+  - **인식**: 인식만
+  - **동작**: 홈 이동 · 그리퍼 열기 · 그리퍼 닫기 · 키보드 조종
+  - **정책 단계**: 큐브 위로 · 잡기·들기 · 잡기 확인 · 그릇 위로 · 놓기
+  - **전체**: 전체 1회 (한 색) · 실물 대화형
+  - **시뮬·마스킹**: 시뮬 · 마스킹
+
+  키: `↑↓` 선택, `Enter` 옵션 폼 열고 시작, `s` 중지, `i` 색 명령·y/n 입력(빨강, r, q …), `d` 장치,
   `?` 도움말, `q` 종료, `Space` 실물 비상 정지.
 - 로그 스크롤: 마우스 휠, `[` `]` 5줄, `Shift+↑↓` 1줄, `PgUp/PgDn` 반 화면, `Home`/`g` 맨 위, `End`/`G` 최신.
   스크롤 중에는 새 로그가 와도 보던 위치가 유지되고, 작업이 끝난 뒤에도 볼 수 있어요. 제목줄에 `120–140/400` 처럼 위치가 나와요.
@@ -53,9 +60,52 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
   (시뮬 8080, 마스킹 8082 …) → 노트북 브라우저 `http://localhost:8080`.
 - TUI를 끝내면(`q`, Ctrl-C, SSH 끊김) TUI가 띄운 프로세스가 모두 정리됩니다. 계속 돌려야 하면 tmux 안에서 실행하세요
   (`tmux`가 없으면 Jetson 관리자에게 설치 여부를 확인하세요. 다시 붙기: `tmux attach -t pnp`).
+- **연결 확인** (실물 디버깅의 첫 단계): `Enter` 한 번으로 아래를 차례로 전부 확인합니다. 하나가 실패해도 끝까지 가고,
+  앞 단계 결과가 필요한 단계는 `SKIP(이유)`가 됩니다. 단계마다 시간 제한이 있어 장치가 멈춰도 다음으로 넘어가요.
+  완전히 읽기 전용입니다: 토크를 바꾸지 않고, 모터에 아무것도 쓰지 않습니다(캘리브레이션도 일치/불일치만 보고).
+
+  | # | 단계 | 확인 내용 |
+  |---|---|---|
+  | 1 | 환경 | python, lerobot, dynamixel_sdk, cv2, torch + CUDA, 사용자 그룹(dialout / video) |
+  | 2 | 설정 | `configs/real.yaml` REQUIRED·TODO 값, 값 검사, kinematics JSON, 홈 자세 |
+  | 3 | 시리얼 | `/dev/serial/by-id`, 설정 포트의 존재·권한, 다른 프로세스가 쓰는지, 열기 |
+  | 4 | 모터 버스 | ID 11–16 ping·모델, 위치(raw)·토크·온도·전압·전류·하드웨어 오류 |
+  | 5 | 캘리브레이션 | LeRobot 캘리브레이션 파일 ↔ 모터 값 일치, 현재 자세 → sim 관절 → TCP, 홈과의 차이 |
+  | 6 | 카메라 | `/dev/v4l/by-id`, `/dev/video*`, overview / wrist 열기, 실제 해상도·fps, 프레임 저장 |
+  | 7 | 인식(HSV) | 각 프레임의 큐브·그릇 HSV 검출 (오버레이·마스크 PNG) |
+  | 8 | 보정 투영 | overview K / T가 있으면 닿는 반경·베이스 투영 이미지, 없으면 SKIP |
+  | 9 | 체크포인트 | 정책 4개 파일 존재 + 로드(GPU가 있으면 GPU; 폼에서 `정책 로드까지 = no`면 파일만) |
+
+  결과: `outputs/connection_check/<YYYYmmdd_HHMMSS>/`에 다음이 저장됩니다. 가장 최근 폴더는 `outputs/connection_check/latest`(링크)와 `latest.txt`로 찾아요.
+  - `summary.txt`: PASS / WARN / FAIL / SKIP 표
+  - `summary.json`
+  - `steps/NN_<단계>.log`
+  - `images/`
+
+  TUI 오른쪽에는 진행 중인 단계와 표가 나옵니다. 직접 실행: `python -m framework.real.conncheck`
+  (`--port`, `--camera overview=/dev/video0`, `--no-policy-load`).
+- **단계별 실행** (인식 / 동작 / 정책 단계 / 전체): 실물 파이프라인을 한 단계씩 실행하며 어디서 안 되는지 찾습니다.
+  - 옵션(항목끼리 공유):
+    - `backend` omx / sim / fake
+    - `dry-run`: yes면 모터에 아무것도 쓰지 않고 보낼 명령만 출력
+    - `목표 색`
+    - `앞 단계부터`: auto = omx는 지금 자세에서 그 단계만, sim / fake는 앞 단계부터 같이
+    - `정책`: act / scripted
+  - 순서 예: 연결 확인 → 인식만 → 홈 이동 → 큐브 위로 → 잡기·들기 → 잡기 확인 → 그릇 위로 → 놓기.
+    각 단계는 인식 결과(목표 큐브·그릇)를 `outputs/stages/state.json`에 남기고, 다음 단계가 그것을 이어서 씁니다
+    (omx에서는 팔이 앞 단계가 끝난 자리에서 시작). 끝날 때 "홈 자세로 돌아갈까요? [y/N]"에 `n`이면 그 자리에 머뭅니다.
+  - 움직이는 항목(dry-run이 아닐 때): 확인 창에 `yes` → 프로그램이 첫 동작 전에 한 번 더 물어요(`i` → `y`).
+    안전 필터(관절 한계·속도 제한·바닥·재동기)는 실물 구동과 같고, `Space` / `s` = SIGINT → 자세 유지.
+  - 결과: `outputs/stages/<시각>_<단계>/`
+    - `result.json`: 단계별 성공/실패·사유·데이터
+    - `log.txt`
+    - 시작·끝 프레임과 인식 오버레이 이미지
+
+    로그에는 `[stage] 결과: 성공 ✓ / 실패 ✗ — 사유`와 이미지 경로가 남아요.
+    직접 실행: `python -m framework.real.stage <단계> --backend omx --color red [--dry-run]`.
 - 실물 순서:
-  1. **실물 dry-run** (토크 끔): 인식과 보낼 명령만 확인합니다.
-  2. **실물 구동**: `Enter` → backend `omx` → `Enter` → 확인 창에 정확히 `yes` 입력(그 외는 취소)
+  1. **연결 확인** → **인식만** → (dry-run=yes로) **전체 1회**: 인식과 보낼 명령만 확인합니다.
+  2. **실물 대화형**: `Enter` → backend `omx` → `Enter` → 확인 창에 정확히 `yes` 입력(그 외는 취소)
      → 프로그램이 "홈 자세로 천천히 이동할까요? [y/N]"를 한 번 더 물어요: `i` → `y` → `Enter` (2단계 확인)
      → `i`로 색 명령(빨강 …). 실물 구동 중에는 상단 바가 빨간 "Space = 비상 정지"로 바뀝니다.
   3. **정지**: `Space`(어느 화면, 입력줄에서도) 또는 `s` = 즉시 Ctrl-C(SIGINT) → 현재 자세 유지
@@ -65,8 +115,7 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
   - 실물 구동 중 입력줄에는 공백 없는 명령만 쓰세요(빨강, red, r, q): `Space`는 항상 정지 키입니다.
   - 웹 런처에는 실물 구동이 없습니다(정지 키가 네트워크·브라우저를 거치지 않도록 TUI에서만).
 - 모터 연결·홈 자세 테스트 (실물 구동 전에):
-  1. **모터 연결 확인** (`omx`): 포트 → 모터 응답(ID·모델) → 위치·토크·온도·전압·하드웨어 오류 표와 홈 자세 값.
-     읽기만 하고 토크를 바꾸지 않습니다. (`점검 motors`는 토크를 끄므로 팔이 처질 수 있어요.)
+  1. **연결 확인**: 4·5단계가 모터 응답·위치·토크·온도·전압·하드웨어 오류와 홈 자세와의 차이를 보여줍니다(읽기 전용).
   2. **키보드 조종**: `Enter` → 옵션(빈칸 = `configs/real.yaml` 값) → `yes` → 같은 연결 확인 후 토크를 켜고 현재 자세를 유지합니다
      (카메라는 열지 않음). 실행 중 `Enter` = 조종 키 켜기(상단 바 표시), `Esc` = 끄기.
      - 관절: `q/a` J1, `w/s` J2, `e/d` J3, `r/f` J4, `t/g` J5 (+/−, 한 번 = 관절 스텝). 누르고 있으면 계속, 떼면 바로 멈춤.
@@ -78,7 +127,9 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
        `P` = `configs/real.yaml`에 저장(`teleop.jog_speed / step_deg / step_mm`, `safety.home_speed`: 실물 구동의 홈 속도도 바뀜).
        `i`로 직접 입력도 돼요: `jog_speed=0.4`, `home_speed=0.3`, `step_deg=2`, `step_mm=5`, `home`, `status` (공백 없이).
      - 안전은 실물 구동과 같습니다: 관절 한계, 바닥(`tcp_z_min`) 아래로 안 감, 명령과 실제가 크게 벌어지면 멈춤(재동기).
-  - 키보드 조종과 실물 구동·점검은 같은 시리얼 포트를 쓰므로 동시에 못 켭니다(TUI가 막아요). 웹 런처에는 없습니다.
+       시작할 때 관절이 한계 밖이면 저절로 끌어오지 않고, 그 관절은 한계 안쪽으로만 움직입니다.
+  - 키보드 조종·단계 실행·실물 대화형·연결 확인은 같은 시리얼 포트를 쓰므로 `omx`에서는 동시에 못 켭니다(TUI가 막아요).
+    웹 런처에는 없습니다.
 - 짧게: `./tui.sh` 만 쳐도 돼요. Jetson 호스트처럼 LeRobot이 없으면 `air-pnp-jetson` 이미지로 위 compose 명령을 대신 실행해요(`--docker` 강제, `--host` 호스트 python 강제).
 - `tui` / `launcher` / `mask` 는 카메라·OMX가 안 꽂혀 있어도 시작해요(`/dev` 마운트). 나중에 꽂은 장치도 바로 보여요. `real` / `check` 는 `.env` 의 장치가 있어야 시작해요.
 

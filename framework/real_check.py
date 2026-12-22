@@ -93,11 +93,58 @@ def check_cameras(rc, out: Path):
         hw.close(torque_off=True)
 
 
+PALETTE = {"red": (255, 0, 0), "orange": (255, 128, 0), "yellow": (255, 230, 0), "green": (0, 200, 0),
+           "blue": (0, 80, 255), "purple": (170, 0, 255)}
+
+
+def hsv_overlay(rgb, cfg, colors=None, bowl=True, wrist=False):
+    """The pipeline's HSV segmenter on one frame: (overlay RGB, report). report = {color: {n, px, areas, centers}}
+    (+ "bowl": {n, areas, centers} or {"error"}). wrist: wrist-scale blob areas (the overview area range would drop
+    the large near-field blobs) and no bowl silhouette test."""
+    from perception.segment import HSVSegmenter, make_segmenter
+    p = cfg.perception
+    if wrist:
+        h, w = rgb.shape[:2]
+        seg = HSVSegmenter(p.hsv, min_area=100, max_area=w * h, min_solidity=0.3, expected_area_fn=None,
+                           grow_v_min=p.grow_v_min)
+    else:
+        seg = make_segmenter(p)            # = the pipeline's segmenter (no merged-blob split: no camera model here)
+    over = rgb.copy()
+    rep = {}
+    for c in colors or cfg.cubes.colors:
+        inst = seg.segment(rgb, c)
+        m = seg.color_mask(rgb, c)
+        over[m] = (0.4 * over[m] + 0.6 * np.array(PALETTE.get(c, (255, 255, 255)))).astype(np.uint8)
+        rep[c] = {"n": len(inst), "px": int(m.sum()), "areas": [int(i.mask.sum()) for i in inst],
+                  "centers": [[int(v) for v in np.round(i.centroid)] for i in inst]}
+    if bowl:
+        try:
+            from framework.perception_rt import WristBowlMask
+            if wrist:
+                bm = WristBowlMask(type("F", (), {"seg": make_segmenter(p)})(), rgb.shape[1::-1]).mask(rgb)
+                bl = [bm] if bm.any() else []
+            else:
+                bl = [b.mask for b in make_segmenter(p).segment_bowl(rgb)]
+            for b in bl:
+                over[b] = (0.5 * over[b] + 0.5 * np.array([120, 60, 20])).astype(np.uint8)
+            rep["bowl"] = {"n": len(bl), "areas": [int(b.sum()) for b in bl],
+                           "centers": [[int(np.nonzero(b)[1].mean()), int(np.nonzero(b)[0].mean())] for b in bl]}
+        except Exception as e:                                   # noqa: BLE001
+            rep["bowl"] = {"error": f"{type(e).__name__}: {e}"}
+    return over, rep
+
+
+def print_hsv_report(rep):
+    for c, v in rep.items():
+        if c == "bowl":
+            print(f"bowl   : {v['n']} 후보 (영역 {v['areas']})" if "n" in v else f"bowl   : 확인 못 함 ({v['error']})")
+        else:
+            print(f"{c:7s}: {v['n']} 개 (마스크 픽셀 {v['px']}, 영역 {v['areas']}, 중심 {v['centers']})")
+
+
 def check_hsv(rc, out: Path, image=None):
     import cv2
-    from perception.segment import make_segmenter
     cfg = env_config(rc)
-    p = cfg.perception
     if image:
         rgb = cv2.cvtColor(cv2.imread(image), cv2.COLOR_BGR2RGB)
     else:
@@ -106,22 +153,8 @@ def check_hsv(rc, out: Path, image=None):
             rgb = hw.frame("overview")
         finally:
             hw.close(torque_off=True)
-    seg = make_segmenter(p)                    # = the pipeline's segmenter (no merged-blob split: no camera model here)
-    pal = {"red": (255, 0, 0), "orange": (255, 128, 0), "yellow": (255, 230, 0), "green": (0, 200, 0),
-           "blue": (0, 80, 255), "purple": (170, 0, 255)}
-    over = rgb.copy()
-    for c in cfg.cubes.colors:
-        inst = seg.segment(rgb, c)
-        m = seg.color_mask(rgb, c)
-        over[m] = (0.4 * over[m] + 0.6 * np.array(pal.get(c, (255, 255, 255)))).astype(np.uint8)
-        print(f"{c:7s}: {len(inst)} 개 (마스크 픽셀 {int(m.sum())}, 영역 {[int(i.mask.sum()) for i in inst]})")
-    try:
-        bowl = seg.segment_bowl(rgb)
-        for b in bowl:
-            over[b.mask] = (0.5 * over[b.mask] + 0.5 * np.array([120, 60, 20])).astype(np.uint8)
-        print(f"bowl   : {len(bowl)} 후보")
-    except Exception as e:                                       # noqa: BLE001
-        print(f"bowl   : 확인 못 함 ({e})")
+    over, rep = hsv_overlay(rgb, cfg)
+    print_hsv_report(rep)
     _save(out / "overview.png", rgb)
     _save(out / "hsv_overlay.png", over)
     print("색이 안 잡히거나 테이블이 잡히면 configs/real.yaml env.perception.hsv / bowl_hsv 를 조정하세요.")
@@ -224,19 +257,9 @@ def calib_extrinsics(rc, board, square, origin, yaw_deg, out: Path, image=None):
           "(--board-yaw = 그 방향의 world 각도). 카메라 위치가 실제와 다르면 두 값을 고쳐 다시 실행하세요.")
 
 
-def check_projection(rc, out: Path, image=None):
+def projection_overlay(rc, cfg, rgb):
+    """Reach circles, the robot base and world +x drawn through calibration.overview K / T_world_cam."""
     import cv2
-    cfg = env_config(rc)
-    if rc.overview.K is None or rc.overview.T is None:
-        sys.exit("calibration.overview.K / T_world_cam 이 필요해요")
-    if image:
-        rgb = cv2.cvtColor(cv2.imread(image), cv2.COLOR_BGR2RGB)
-    else:
-        hw = _hw(rc, motors=False)
-        try:
-            rgb = hw.frame("overview")
-        finally:
-            hw.close(torque_off=True)
     h, w = rgb.shape[:2]
     K, T = rc.overview.K_at(w, h), rc.overview.T
     img = rgb.copy()
@@ -252,7 +275,23 @@ def check_projection(rc, out: Path, image=None):
         cv2.polylines(img, [np.array(pts, np.int32)], True, col, 2)
     cv2.drawMarker(img, proj(base), (255, 255, 0), cv2.MARKER_CROSS, 20, 2)
     cv2.arrowedLine(img, proj(base), proj(base + [0.1, 0, 0]), (255, 0, 255), 2)
-    _save(out / "projection.png", img)
+    return img
+
+
+def check_projection(rc, out: Path, image=None):
+    import cv2
+    cfg = env_config(rc)
+    if rc.overview.K is None or rc.overview.T is None:
+        sys.exit("calibration.overview.K / T_world_cam 이 필요해요")
+    if image:
+        rgb = cv2.cvtColor(cv2.imread(image), cv2.COLOR_BGR2RGB)
+    else:
+        hw = _hw(rc, motors=False)
+        try:
+            rgb = hw.frame("overview")
+        finally:
+            hw.close(torque_off=True)
+    _save(out / "projection.png", projection_overlay(rc, cfg, rgb))
     print("초록 / 빨강 원 = 잡을 수 있는 반경(reach.radius), 십자 = 로봇 베이스, 화살표 = world +x 10 cm. 실물과 맞는지 보세요.")
 
 

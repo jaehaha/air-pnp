@@ -108,11 +108,15 @@ class Teleop:
     def start(self):
         self.read()
         self.q_cmd = self.q_meas.copy()
-        self.q_tgt = np.clip(self.q_meas, self.lo, self.hi)
+        self.q_tgt = self.q_meas.copy()                        # hold exactly here (never an automatic move)
         self.g_pct = self.g_tgt = self.g_meas_pct
         out = np.any(self.q_meas < self.lo - 1e-6) | np.any(self.q_meas > self.hi + 1e-6)
         if out:
-            say("[teleop] 주의: 지금 관절이 안전 한계 밖이에요. 한계 쪽으로만 움직여요.")
+            say("[teleop] 주의: 지금 관절이 안전 한계 밖이에요. 그 관절은 한계 안쪽으로만 움직여요 (자동으로 끌어오지 않음).")
+
+    def bounds(self):
+        """Joint limits; a joint that is outside them (at start) may stay there and only move back inside."""
+        return np.minimum(self.lo, self.q_cmd), np.maximum(self.hi, self.q_cmd)
 
     def lead(self):
         return max(np.deg2rad(self.p["step_deg"]), self.p["jog_speed"] * 0.3)
@@ -185,7 +189,7 @@ class Teleop:
     def hold(self, why=""):
         self.read()
         self.q_cmd = self.q_meas.copy()
-        self.q_tgt = np.clip(self.q_meas, self.lo, self.hi)
+        self.q_tgt = self.q_meas.copy()
         self.v[:] = 0
         self.mode = "hold"
         self.g_tgt = self.g_pct
@@ -195,7 +199,7 @@ class Teleop:
             say(f"[teleop] {why}")
 
     def _set_target(self, q, what):
-        q_c = np.clip(q, self.lo, self.hi)
+        q_c = np.clip(q, *self.bounds())
         if np.any(np.abs(q_c - q) > 1e-9):
             self.stats["clipped"] += 1
             self.note = f"{what}: 관절 한계"
@@ -215,7 +219,7 @@ class Teleop:
                 break
             Jp = np.cross(axes, p - anchors).T
             dq = Jp.T @ np.linalg.solve(Jp @ Jp.T + 1e-4 * np.eye(3), e)
-            q = np.clip(q + dq, self.lo, self.hi)
+            q = np.clip(q + dq, *self.bounds())
         return q, err
 
     def _grip_step(self, sgn):
@@ -238,7 +242,7 @@ class Teleop:
             self.stats["resyncs"] += 1
             self.q_cmd = self.q_meas.copy()
             self.v[:] = 0
-            self.q_tgt, self.mode = np.clip(self.q_meas, self.lo, self.hi), "hold"
+            self.q_tgt, self.mode = self.q_meas.copy(), "hold"
             self.note = "재동기: 명령과 실제 관절 차이가 큼 → 정지"
             say("[teleop] 경고: 명령과 실제 관절 차이가 커서 멈추고 다시 맞춤 (막힘/충돌?)")
         spd = self.speed()
@@ -249,12 +253,15 @@ class Teleop:
             v_des *= spd / m
         acc = 4.0 * spd * self.dt                              # full speed in ~0.25 s
         self.v = self.v + np.clip(v_des - self.v, -acc, acc)
-        q_next = np.clip(self.q_cmd + self.v * self.dt, self.lo, self.hi)
+        q_next = np.clip(self.q_cmd + self.v * self.dt, *self.bounds())
         z_next = self.kin.fk(q_next)[0][2]
         if z_next < self.rc.tcp_z_min and z_next < self.kin.fk(self.q_cmd)[0][2]:     # only moves that go lower
             self.stats["floor_holds"] += 1
             q_next, self.v[:] = self.q_cmd.copy(), 0
             self.q_tgt = self.q_cmd.copy()
+            if self.mode == "home":
+                say("[teleop] 홈 이동 멈춤: 경로가 바닥(tcp_z_min) 아래로 내려가요. 팔을 먼저 위로 올린 뒤 h")
+            self.mode = "hold"
             self.note = "바닥(tcp_z_min) 아래로는 못 가요"
         self.q_cmd = q_next
         if self.mode == "home" and np.abs(self.q_tgt - self.q_cmd).max() < 2e-3 and np.abs(self.v).max() < 1e-3:
@@ -352,6 +359,7 @@ def main(argv=None) -> int:
     try:
         rc = load_real_config(args.real_config)
         cfg = env_config(rc, args.config)
+        rc.validate("sim")                     # sign, limits, speeds (REQUIRED calibration values are not needed here)
     except RealConfigError as e:
         say(f"[teleop] 설정 오류: {e}")
         return 2
