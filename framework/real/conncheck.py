@@ -16,8 +16,8 @@ SKIP with the reason):
    8 projection   calibration.overview K / T_world_cam drawn on the overview frame (SKIP without K / T)
    9 checkpoints  the 4 ACT checkpoints exist and load (GPU when available)
 
-Results: outputs/connection_check/<YYYYmmdd_HHMMSS>/ summary.txt (table), summary.json, steps/NN_<step>.log,
-images/*.png; outputs/connection_check/latest (symlink) + latest.txt. Exit code 0 = no FAIL, 1 = some FAIL,
+Results (overwritten every run): outputs/connection_check/ summary.txt (table), summary.json, steps/NN_<step>.log,
+images/*.png. Exit code 0 = no FAIL, 1 = some FAIL,
 130 = interrupted. The TUI ('연결 확인') shows the progress from the '[stats] {json}' lines."""
 from __future__ import annotations
 
@@ -111,8 +111,11 @@ class Check:
     def __init__(self, args):
         self.args = args
         self.t0 = time.time()
-        self.stamp = time.strftime("%Y%m%d_%H%M%S")
-        self.out = Path(args.out_root) / self.stamp
+        self.out = Path(args.out_root)                  # overwritten every run (no per-run folders)
+        if self.out.is_dir() and (self.out.resolve() == OUT_ROOT.resolve() or (self.out / "summary.json").exists()):
+            import shutil
+            for p in self.out.iterdir():
+                shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink()
         (self.out / "steps").mkdir(parents=True, exist_ok=True)
         (self.out / "images").mkdir(parents=True, exist_ok=True)
         self.rc = self.cfg = self.robot = None
@@ -222,15 +225,6 @@ class Check:
              "config": rel(self.rc.path) if self.rc else None, "port": self.rc.port if self.rc else None,
              "ok": not any(s.status == "FAIL" for s in self.steps), "steps": [s.to_dict() for s in self.steps]},
             indent=1, ensure_ascii=False, default=str), encoding="utf-8")
-        root = self.out.parent
-        (root / "latest.txt").write_text(self.stamp + "\n")
-        link = root / "latest"
-        try:
-            if link.is_symlink() or link.exists():
-                link.unlink()
-            link.symlink_to(self.stamp)
-        except OSError:
-            pass
 
     def _save(self, name, rgb):
         import cv2

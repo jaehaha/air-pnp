@@ -39,8 +39,8 @@ class TestConnectionCheck(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 code = Check(args).run()
             self.assertEqual(code, 1)                                  # missing port / cameras = FAIL
-            out = tmp / "cc" / (tmp / "cc" / "latest.txt").read_text().strip()
-            self.assertTrue((tmp / "cc" / "latest").exists())
+            out = tmp / "cc"                      # results are written straight here (overwritten every run)
+            self.assertFalse((tmp / "cc" / "latest").exists())       # no per-run folders / latest link any more
             for f in ("summary.txt", "summary.json", "steps/03_serial.log", "steps/09_checkpoints.log"):
                 self.assertTrue((out / f).exists(), f)
             st = {s["key"]: s["status"] for s in json.loads((out / "summary.json").read_text())["steps"]}

@@ -1,10 +1,14 @@
-"""One stage of the real pipeline at a time (debugging on the robot; the SSH TUI's 인식 / 동작 / 정책 단계 / 전체 items).
+"""One stage of the real pipeline at a time (debugging on the robot; the SSH TUI's 인식 / 동작 / Policy Step / 전체 items).
 
     python -m framework.real.stage STAGE [--backend omx|sim|fake] [--dry-run] [--color red] [--camera both]
                                          [--prep auto|yes|no] [--policy-mode act|scripted] [--confirm-stdin]
 
   stage          what runs (framework.skills, the same code as the full run)            moves
   perceive       overview: detect_bowl + perceive (target cube xyz / yaw / reach); wrist: HSV   no (read-only)
+  choose         every cube candidate (all colors) + the bowl, masked; the target of --color   no (read-only)
+                 is chosen (= perceive) and shown: masked PNG + a text map in the log
+  (TUI names of the policy steps: choose, Approach_to_obj = mv_to_cube, Pick = grasp, Check = verify,
+   Approach_to_bowl = mv_to_bowl, Place = place)
   home           slowly to the home pose (safety.home_speed)                                    yes
   gripper_open   gripper fully open / closed, arm holds                                         yes
   gripper_close
@@ -39,15 +43,17 @@ import numpy as np
 
 from .. import ROOT  # noqa: F401  (sys.path for main/)
 
-STAGES = ["perceive", "home", "gripper_open", "gripper_close", "mv_to_cube", "grasp", "verify", "mv_to_bowl", "place",
-          "pipeline"]
-CHAIN = ["perceive", "mv_to_cube", "grasp", "verify", "mv_to_bowl", "place"]
-MOVES = set(STAGES) - {"perceive"}
+STAGES = ["perceive", "choose", "home", "gripper_open", "gripper_close", "mv_to_cube", "grasp", "verify", "mv_to_bowl",
+          "place", "pipeline"]
+CHAIN = ["choose", "mv_to_cube", "grasp", "verify", "mv_to_bowl", "place"]
+READ_ONLY = {"perceive", "choose"}
+MOVES = set(STAGES) - READ_ONLY
 NEEDS_POLICY = {"mv_to_cube", "grasp", "mv_to_bowl", "place", "pipeline"}
 OUT_ROOT = ROOT / "outputs" / "stages"
 STATE_MAX_AGE_S = 3600
-KO = {"perceive": "인식", "home": "홈 이동", "gripper_open": "그리퍼 열기", "gripper_close": "그리퍼 닫기",
-      "mv_to_cube": "큐브 위로", "grasp": "잡기", "verify": "잡기 확인", "mv_to_bowl": "그릇 위로", "place": "놓기",
+KO = {"perceive": "인식", "choose": "choose", "home": "홈 이동", "gripper_open": "그리퍼 열기",
+      "gripper_close": "그리퍼 닫기", "mv_to_cube": "Approach_to_obj", "grasp": "Pick", "verify": "Check",
+      "mv_to_bowl": "Approach_to_bowl", "place": "Place",
       "pipeline": "전체 1회"}
 
 
@@ -93,7 +99,9 @@ class StageRun:
         steps = [{"step": s.step, "ok": s.ok, "reason": s.reason} for s in (R.steps if R else [])]
         print("[stats] " + json.dumps({"type": "stage", "stage": self.args.stage, "phase": self.phase,
                                        "steps": steps[-12:], "dir": rel(self.out), "dry_run": self.args.dry_run,
-                                       "backend": self.args.backend}, ensure_ascii=False), flush=True)
+                                       "backend": self.args.backend, "map": getattr(self, "panel_map", None),
+                                       "target": getattr(self, "panel_target", None)}, ensure_ascii=False),
+              flush=True)
 
     def save_img(self, name, rgb, why=""):
         import cv2
@@ -174,10 +182,10 @@ class StageRun:
             self.start_err = f"설정 오류: {e}"
             return 2
         self.rc, self.cfg = rc, cfg
-        read_only = a.dry_run or a.stage == "perceive"
+        read_only = a.dry_run or a.stage in READ_ONLY
         a.env_cfg, a.viewer = cfg, False
         print(f"[stage] {KO[a.stage]} ({a.stage}) · backend {a.backend} · "
-              + ("DRY-RUN: 모터에 아무것도 쓰지 않음 (토크 그대로)" if read_only and a.stage != "perceive" else
+              + ("DRY-RUN: 모터에 아무것도 쓰지 않음 (토크 그대로)" if read_only and a.stage not in READ_ONLY else
                  "읽기 전용 (움직이지 않음)" if read_only else "실제 동작")
               + f" · 색 {a.color} · 결과 {rel(self.out)}", flush=True)
         box = {}
@@ -293,6 +301,131 @@ class StageRun:
             if not R.steps[-1].ok and "overview" not in cams:
                 raise S.SkillFailed(f"wrist에서 {a.color} 큐브가 안 보여요", "fail", "not_found")
 
+    # ------------------------------------------------------------------ choose
+    PAL = {"red": (255, 40, 40), "orange": (255, 140, 0), "yellow": (255, 230, 0), "green": (0, 210, 0),
+           "blue": (40, 110, 255), "purple": (180, 60, 255)}
+    LETTER = {"red": "r", "orange": "o", "yellow": "y", "green": "g", "blue": "b", "purple": "p"}
+
+    def st_choose(self):
+        """Every candidate cube of every color + the bowl as masks; the --color target picked by the pipeline's
+        own rule (skills.perceive: reachable, not in the bowl, select_rule); masked image + text map."""
+        from .. import skills as S
+        from ..executor import _bowl_status, _perceive_status
+        a, R = self.args, self.R
+        txt, d = self.pose_text()
+        if d > 5:
+            print(f"[stage] 주의: 팔이 홈 자세가 아니에요 ({txt}) — overview에서 팔이 큐브/그릇을 가릴 수 있어요")
+        self.env._frames = {}
+        rgb = self.env.render("overview")
+        self.save_img("choose_overview", rgb, "overview 원본")
+        if R.finder is None:
+            raise S.SkillFailed("overview 보정(calibration.overview K / T_world_cam)이 없어 위치·도달을 몰라요: "
+                                "'인식만'(HSV)으로 색 검출만 볼 수 있어요", "refusal", "no_calibration")
+        self.dirty = True
+        try:
+            self.bowl = R.run("detect_bowl", S.detect_bowl, "choose", status=_bowl_status)
+        except S.SkillFailed:
+            self.bowl = None
+        cands = []
+        for c in self.cfg.cubes.colors:
+            res = R.finder.find(rgb, c)
+            for i, inst in enumerate(res["instances"]):
+                xyz = res["xyz_all"][i]
+                ok = res["reach"][i][0] if i < len(res["reach"]) else False
+                cands.append({"color": c, "mask": inst.mask, "uv": [int(v) for v in inst.centroid],
+                              "xyz": None if xyz is None else np.round(np.asarray(xyz, float), 3).tolist(),
+                              "reach": bool(ok), "in_bowl": S.in_bowl(R, xyz)})
+        print(f"[stage] 후보 {len(cands)}개 (번호 = 이미지의 숫자):")
+        print(f"   #  {'색':<7} {'픽셀(u,v)':<11} {'위치 xyz [m]':<24} 상태")
+        for k, c in enumerate(cands):
+            state = "그릇 안" if c["in_bowl"] else ("닿음" if c["reach"] else "안 닿음")
+            print(f"  {k:2d}  {c['color']:<7} {str(tuple(c['uv'])):<11} {str(c['xyz']):<24} {state}")
+        try:
+            self.r1 = R.run("choose", S.perceive, a.color, 0, status=_perceive_status)
+        finally:
+            tgt = None if self.r1 is None else next(
+                (k for k, c in enumerate(cands) if c["color"] == a.color and np.array_equal(c["mask"], self.r1["mask"])),
+                None)
+            img, only = self.draw_choose(rgb, cands, tgt)
+            self.save_img("choose_masked", img, "마스킹 화면: 색 = 후보 마스크, 흰 테두리 + TARGET = 고른 물체, 갈색 = 그릇")
+            self.save_img("choose_mask_only", only, "마스크만 (검은 배경)")
+            self.print_map(rgb.shape[:2], cands, tgt)
+            if tgt is not None:
+                self.panel_target = (f"고른 물체 @: #{tgt} {a.color}, xyz {cands[tgt]['xyz']} m, "
+                                     f"yaw {np.rad2deg(self.r1['yaw']):.0f}°")
+                print(f"[stage] 고른 물체: #{tgt} {a.color} 큐브, xyz {cands[tgt]['xyz']} m, "
+                      f"yaw {np.rad2deg(self.r1['yaw']):.0f}° → 다음 단계(Approach_to_obj)가 이걸 써요")
+            else:
+                self.panel_target = f"고를 {a.color} 큐브 없음 (후보 {len(cands)}개)"
+            self.stats()
+
+    def draw_choose(self, rgb, cands, tgt):
+        import cv2
+        rgb = np.asarray(rgb)
+        img = (rgb * 0.35).astype(np.uint8)                         # dimmed scene, masks in full color
+        only = np.zeros_like(rgb)
+        if self.bowl is not None and self.bowl.get("mask") is not None:
+            b = self.bowl["mask"]
+            img[b] = (0.5 * rgb[b] + 0.5 * np.array([150, 90, 40])).astype(np.uint8)
+            only[b] = (150, 90, 40)
+        for k, c in enumerate(cands):
+            m = c["mask"]
+            col = np.array(self.PAL.get(c["color"], (255, 255, 255)))
+            img[m] = (0.3 * rgb[m] + 0.7 * col).astype(np.uint8)
+            only[m] = col
+            u, v = c["uv"]
+            tag = f"{k}" + ("" if c["reach"] else " x") + (" in" if c["in_bowl"] else "")
+            cv2.putText(img, tag, (u + 8, v - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        if tgt is not None:
+            m = cands[tgt]["mask"].astype(np.uint8)
+            cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for im in (img, only):
+                cv2.drawContours(im, cnts, -1, (255, 255, 255), 3)
+            u, v = cands[tgt]["uv"]
+            cv2.putText(img, "TARGET", (u - 30, v - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(img, f"choose: {self.args.color}  (x = out of reach, in = in bowl)", (8, 20),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
+        return img, only
+
+    def text_map(self, hw, cands, tgt, cols=48, max_rows=22) -> list[str]:
+        """The masked screen as text (the TUI shows no images), cropped to the objects: letter = cube color,
+        @ = target, ~ = bowl."""
+        h, w = hw
+        layers = []
+        if self.bowl is not None and self.bowl.get("mask") is not None:
+            layers.append((self.bowl["mask"], "~"))
+        layers += [(c["mask"], self.LETTER.get(c["color"], "?")) for c in cands]
+        if tgt is not None:
+            layers.append((cands[tgt]["mask"], "@"))
+        y0, y1, x0, x1 = 0, h, 0, w
+        if layers:                                     # crop to the objects (+ margin): bigger letters
+            ys_, xs_ = np.nonzero(np.any([m for m, _ in layers], axis=0))
+            pad = 30
+            y0, y1 = max(0, ys_.min() - pad), min(h, ys_.max() + pad)
+            x0, x1 = max(0, xs_.min() - pad), min(w, xs_.max() + pad)
+        rows = int(np.clip(round(cols * (y1 - y0) / max(x1 - x0, 1) / 2), 6, max_rows))
+        ys = np.linspace(y0, y1, rows + 1).astype(int)
+        xs = np.linspace(x0, x1, cols + 1).astype(int)
+        grid = [[" "] * cols for _ in range(rows)]
+        for m, ch in layers:
+            for r in range(rows):
+                band = m[ys[r]:ys[r + 1]]
+                if not band.any():
+                    continue
+                for q in range(cols):
+                    if band[:, xs[q]:xs[q + 1]].any():
+                        grid[r][q] = ch
+        return ["".join(r) for r in grid]
+
+    def print_map(self, hw, cands, tgt):
+        rows = self.text_map(hw, cands, tgt)
+        print("[stage] 마스킹 화면 (overview, r o y g b p = 큐브 색, @ = 고른 물체, ~ = 그릇):")
+        print("  +" + "-" * len(rows[0]) + "+")
+        for row in rows:
+            print("  |" + row + "|")
+        print("  +" + "-" * len(rows[0]) + "+")
+        self.panel_map = self.text_map(hw, cands, tgt, cols=46, max_rows=10)      # the TUI panel (no scrolling)
+
     def draw_overview(self, rgb):
         import cv2
         img = np.asarray(rgb).copy()
@@ -318,7 +451,7 @@ class StageRun:
         if self.r1 is None:
             why = self.load_state(self.args.color) if not self.args.prep_on else "준비 단계에서 인식 실패"
             if self.r1 is None:
-                raise S.SkillFailed(f"목표 큐브 정보가 없어요 ({why}): 먼저 '인식' 또는 '큐브 위로'를 실행하세요 "
+                raise S.SkillFailed(f"목표 큐브 정보가 없어요 ({why}): 먼저 'choose' 또는 'Approach_to_obj'를 실행하세요 "
                                     f"(또는 준비=yes)", "refusal", "no_state")
             print(f"[stage] 목표 큐브: 저장된 상태에서 ({self.state_src}): {self.args.color} xyz "
                   f"{np.round(self.r1['xyz'], 3).tolist()}, yaw {np.rad2deg(self.r1['yaw']):.0f}°")
@@ -332,7 +465,7 @@ class StageRun:
                 self.bowl = self.R.run("detect_bowl", S.detect_bowl, "now")
                 self.dirty = True
             except S.SkillFailed:
-                raise S.SkillFailed("그릇 위치를 몰라요: 먼저 '인식'을 실행하세요 (홈 자세에서)", "refusal", "no_bowl")
+                raise S.SkillFailed("그릇 위치를 몰라요: 먼저 'choose'를 실행하세요 (홈 자세에서)", "refusal", "no_bowl")
         self.R.bowl = self.bowl
         print(f"[stage] 그릇: 중심 {np.round(self.bowl['center'][:2], 3).tolist()} ({self.bowl.get('where')})")
 
@@ -372,7 +505,7 @@ class StageRun:
         p = self.env.tcp_pose()[0]
         dxy = float(np.linalg.norm(p[:2] - self.r1["xyz"][:2]))
         if dxy > 0.06:
-            print(f"[stage] 주의: TCP가 목표 큐브에서 {dxy * 100:.1f} cm 떨어져 있어요 (보통 '큐브 위로' 다음에 실행)")
+            print(f"[stage] 주의: TCP가 목표 큐브에서 {dxy * 100:.1f} cm 떨어져 있어요 (보통 'Approach_to_obj' 다음에 실행)")
         for k in range(MAX_REGRASPS + 1):
             try:
                 R.run("grasp", S.grasp, self.r1, status=_grasp_status)
@@ -380,7 +513,7 @@ class StageRun:
             except S.SkillFailed as e:
                 if e.code != "failed_grip" or R.mv_pol is None or k == MAX_REGRASPS:
                     raise
-                R.say(f"  [grasp      ] 다시 잡기 {k + 1}/{MAX_REGRASPS} (지금 위치에서 큐브 위로 이동부터)")
+                R.say(f"  [grasp      ] 다시 잡기 {k + 1}/{MAX_REGRASPS} (지금 위치에서 Approach_to_obj부터)")
                 R.run("mv_to_cube", S.mv_to_cube, self.r1, status=_mv_status)
 
     def st_verify(self):

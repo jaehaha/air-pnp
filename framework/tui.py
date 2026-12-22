@@ -7,7 +7,8 @@ Left: jobs in groups, with state / PID / exit code:
   점검        연결 확인 (framework.real.conncheck: every check in one read-only run, PASS/FAIL table)
   인식        인식만 (framework.real.stage perceive)
   동작        홈 이동, 그리퍼 열기 / 닫기 (stages), 키보드 조종 (framework.real.teleop)
-  정책 단계   큐브 위로, 잡기, 잡기 확인, 그릇 위로, 놓기 (stages; options shared: backend, dry-run, color, …)
+  Policy Step choose, Approach_to_obj, Pick, Check, Approach_to_bowl, Place (stages; options shared: backend,
+              dry-run, color, …)
   전체        전체 1회 (stage pipeline), 실물 대화형 (the real run REPL)
   시뮬·마스킹 simulation, camera masking
 Right: the selected job's live log (+ a panel: check table, stage steps, teleop joints, masking statistics).
@@ -56,17 +57,18 @@ TELEOP_INFO = ("키보드 조종: 토크를 켜고 키로 팔을 움직여요 (�
                "정지: Space = 그 자리 멈춤 (계속 실행) · s = 종료 (현재 자세 유지, 토크 유지).")
 CHECK_INFO = ("연결 확인: Enter 한 번으로 환경·설정·시리얼·모터·캘리브레이션·카메라·인식·보정·체크포인트를",
               "차례로 전부 확인해요. 하나가 실패해도 끝까지 가요 (앞 단계가 필요한 단계는 SKIP).",
-              "읽기만 해요: 토크·모터 값을 바꾸지 않아요. 결과: outputs/connection_check/<시각>/ (latest)")
+              "읽기만 해요: 토크·모터 값을 바꾸지 않아요. 결과: outputs/connection_check/ (매번 덮어씀)")
 STAGE_INFO = {
     "perceive": "인식만: overview(그릇 + 목표 큐브 xyz·yaw·도달) / wrist(HSV). 움직이지 않음. 이미지·상태 저장",
     "home": "홈 자세로 천천히 (safety.home_speed). 시작 전 'yes' + 프로그램 확인 질문",
     "gripper_open": "그리퍼만 끝까지 열기 (팔은 제자리)",
     "gripper_close": "그리퍼만 끝까지 닫기 (팔은 제자리, 측정 위치·전류 표시)",
-    "mv_to_cube": "큐브 위로 (mv-to-cube): 홈 → 목표 큐브 위 (ACT mv-to-cube, 시간 초과 시 스크립트). 목표 = 저장된 인식 결과",
-    "grasp": "잡기 (grasp): 지금 자세에서 잡기 + 들기 (ACT grasp; 실패 시 큐브 위로부터 다시 잡기 최대 2번)",
-    "verify": "잡기 확인 (verify): 쥔 채로 멈춰서 그리퍼 + wrist 마스크로 쥐었는지 판정",
-    "mv_to_bowl": "그릇 위로 (mv-to-bowl): 쥔 채로 그릇 위로 (ACT mv-to-bowl, 시간 초과 시 스크립트)",
-    "place": "놓기 (place): 그릇 위에서 놓기 (ACT place)",
+    "choose": "choose: 후보 큐브·그릇을 마스킹해 보여주고 목표 색에서 집을 물체를 골라요 (움직이지 않음)",
+    "mv_to_cube": "Approach_to_obj (mv-to-cube): 홈 → 고른 물체 위 (ACT, 시간 초과 시 스크립트). 목표 = choose 결과",
+    "grasp": "Pick (grasp): 지금 자세에서 잡기 + 들기 (ACT grasp; 실패 시 Approach_to_obj부터 다시 잡기 최대 2번)",
+    "verify": "Check (verify): 쥔 채로 멈춰서 그리퍼 + wrist 마스크로 쥐었는지 판정",
+    "mv_to_bowl": "Approach_to_bowl (mv-to-bowl): 쥔 채로 그릇 위로 (ACT mv-to-bowl, 시간 초과 시 스크립트)",
+    "place": "Place (place): 그릇 위에서 놓기 (ACT place)",
     "pipeline": "한 색 큐브 하나를 처음부터 끝까지 (홈 → 인식 → … → 놓기 → 홈 → 확인)",
 }
 STAGE_COMMON = ("단계 결과·이미지: outputs/stages/<시각>_<단계>/ · 다음 단계는 저장된 인식 결과를 이어서 써요",
@@ -84,7 +86,7 @@ CONTROL_HINT = ("조종 키: q/a w/s e/d r/f t/g 관절 · ↑↓ x ←→ y u/j
                 "Space 정지 · +/- 속도 · ,/. 홈속도 · [/] 스텝 · P 저장 · Esc 끄기")
 HELP = ("↑/↓ 작업 선택        Enter 시작 (옵션 폼)     s 중지",
         "점검: 연결 확인 = 환경·설정·시리얼·모터·캘리브레이션·카메라·인식·보정·체크포인트 한 번에",
-        "인식 / 동작 / 정책 단계 / 전체: 실물 파이프라인을 단계별로 (outputs/stages)",
+        "인식 / 동작 / Policy Step / 전체: 실물 파이프라인을 단계별로 (outputs/stages)",
         "  움직이는 항목은 'yes' 확인 후 시작 (dry-run=yes 면 모터에 아무것도 안 씀)",
         "i 명령 입력 (시뮬/실물: 빨강, r, q, 확인 질문엔 y/n)",
         "Space 실물·단계 실행 비상 정지 (SIGINT, 어느 화면에서나)",
@@ -207,12 +209,13 @@ def make_items() -> list[Item]:
                                                     ("home_speed", "홈 이동 속도 rad/s", None, ""),
                                                     ("step_deg", "관절 스텝 deg", None, ""),
                                                     ("step_mm", "TCP 스텝 mm", None, "")]),
-        Item("h_policy", "정책 단계", header=True),
-        stage("mv_to_cube", "큐브 위로", policy),
-        stage("grasp", "잡기·들기", policy),
-        stage("verify", "잡기 확인", policy),
-        stage("mv_to_bowl", "그릇 위로", policy),
-        stage("place", "놓기", policy),
+        Item("h_policy", "Policy Step", header=True),
+        stage("choose", "choose", [F_BACKEND, F_COLOR, F_SEED, F_FRAMES]),
+        stage("mv_to_cube", "Approach_to_obj", policy),
+        stage("grasp", "Pick", policy),
+        stage("verify", "Check", policy),
+        stage("mv_to_bowl", "Approach_to_bowl", policy),
+        stage("place", "Place", policy),
         Item("h_all", "전체", header=True),
         stage("pipeline", "전체 1회 (한 색)", [F_BACKEND, F_DRY, F_COLOR, F_POLICY, F_SEED, F_FRAMES]),
         Item("real_run", "실물 대화형", "real_run", fields=[F_BACKEND, F_DRY, F_SEED, F_FRAMES]),
@@ -264,7 +267,8 @@ class TUI:
 
     def _init_colors(self):
         names = {"run": curses.COLOR_GREEN, "err": curses.COLOR_RED, "ok": curses.COLOR_CYAN,
-                 "head": curses.COLOR_YELLOW, "dim": curses.COLOR_WHITE, "alert": curses.COLOR_RED}
+                 "head": curses.COLOR_YELLOW, "dim": curses.COLOR_WHITE, "alert": curses.COLOR_RED,
+                 "blue": curses.COLOR_BLUE, "mag": curses.COLOR_MAGENTA}
         self.colors = {k: 0 for k in names}
         try:
             curses.start_color()
@@ -340,9 +344,9 @@ class TUI:
         y = 1
         info = {"real_run": REAL_INFO, "teleop": TELEOP_INFO, "conncheck": CHECK_INFO}.get(it.kind)
         if it.kind == "stage":
-            info = (STAGE_INFO[it.fixed["stage"]],) + (STAGE_COMMON if it.fixed["stage"] != "perceive" else STAGE_COMMON[:1])
+            info = (STAGE_INFO[it.fixed["stage"]],) + (STAGE_COMMON if it.fixed["stage"] not in ("perceive", "choose") else STAGE_COMMON[:1])
         if info and it.job.stats:                         # it ran: keep the room for its panel and log
-            info = () if it.kind == "conncheck" else info[:1]
+            info = () if it.kind == "conncheck" or it.fixed.get("stage") == "choose" else info[:1]
         if info and not it.job.running:
             for k, line in enumerate(info):
                 for r in wrap(line, rw):
@@ -617,11 +621,39 @@ class TUI:
                  self.colors["ok"])
         return y + 1
 
+    MAP_COLOR = {"r": ("err", 0), "o": ("head", 0), "y": ("head", 1), "g": ("run", 0), "b": ("blue", 1),
+                 "p": ("mag", 0), "~": ("dim", 0), "@": ("dim", 2)}
+
+    def draw_map(self, rows, x, y, rw) -> int:
+        """choose: the masked overview as colored letters (@ = the chosen object, ~ = the bowl)."""
+        self.put(y, x, "┌" + "─" * len(rows[0]) + "┐", rw, self.colors["dim"])
+        for r in rows:
+            y += 1
+            self.put(y, x, "│" + " " * len(r) + "│", rw, self.colors["dim"])
+            k = 0
+            while k < len(r):
+                e = k
+                while e < len(r) and r[e] == r[k]:
+                    e += 1
+                if r[k] != " " and x + 1 + k < x + rw:
+                    ck, bold = self.MAP_COLOR.get(r[k], ("dim", 0))
+                    attr = self.colors[ck] | (curses.A_BOLD if bold == 1 else 0) | \
+                        (curses.A_REVERSE | curses.A_BOLD if bold == 2 else 0)
+                    self.put(y, x + 1 + k, r[k:e], min(e - k, rw - 1 - k), attr)
+                k = e
+        self.put(y + 1, x, "└" + "─" * len(rows[0]) + "┘", rw, self.colors["dim"])
+        return y + 2
+
     def draw_stage(self, j: Job, x, y, rw) -> int:
         s = j.stats
         self.put(y, x, f"단계: {s.get('phase', '')}   backend {s.get('backend')}" + ("   DRY-RUN" if s.get("dry_run") else ""),
                  rw, self.colors["head"] | curses.A_BOLD)
         y += 1
+        if s.get("map"):                                  # choose: the masked screen instead of the step list
+            self.put(y, x, (s.get("target") or "") + "   (r o y g b p 큐브, ~ 그릇)", rw, self.colors["run"])
+            y = self.draw_map(s["map"], x, y + 1, rw)
+            self.put(y, x, f"이미지: {s.get('dir', '')}/choose_masked.png", rw, self.colors["ok"])
+            return y + 1
         for st in s.get("steps", [])[-6:]:
             self.put(y, x, f"{'✓' if st['ok'] else '✗'} {st['step']}: {st['reason']}", rw,
                      self.colors["run"] if st["ok"] else self.colors["err"])

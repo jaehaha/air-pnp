@@ -33,9 +33,9 @@ SIM_CAMERAS = ["overview", "topdown", "wrist", "free"]
 CHECK_ACTIONS = ["motors", "cameras", "hsv", "projection"]
 BACKENDS = ["omx", "sim", "fake"]
 CUBE_COLORS = ["red", "orange", "yellow", "green", "blue", "purple"]
-STAGES = ["perceive", "home", "gripper_open", "gripper_close", "mv_to_cube", "grasp", "verify", "mv_to_bowl", "place",
+STAGES = ["perceive", "choose", "home", "gripper_open", "gripper_close", "mv_to_cube", "grasp", "verify", "mv_to_bowl", "place",
           "pipeline"]                                # = framework.real.stage.STAGES (no import: that pulls in numpy)
-MOVING_STAGES = set(STAGES) - {"perceive"}
+MOVING_STAGES = set(STAGES) - {"perceive", "choose"}
 INTERRUPT_FIRST = {"real_run", "stage"}             # stop = SIGINT first (hold the pose), questions answered 'n'
 PORT_RE = re.compile(r"(?:localhost|127\.0\.0\.1):(\d{2,5})")
 LOG_LINES = 2000                                   # long tracebacks stay whole

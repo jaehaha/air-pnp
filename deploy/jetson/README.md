@@ -45,7 +45,7 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
   - **점검**: 연결 확인 (전부)
   - **인식**: 인식만
   - **동작**: 홈 이동 · 그리퍼 열기 · 그리퍼 닫기 · 키보드 조종
-  - **정책 단계**: 큐브 위로 · 잡기·들기 · 잡기 확인 · 그릇 위로 · 놓기
+  - **Policy Step**: choose · Approach_to_obj · Pick · Check · Approach_to_bowl · Place
   - **전체**: 전체 1회 (한 색) · 실물 대화형
   - **시뮬·마스킹**: 시뮬 · 마스킹
 
@@ -76,7 +76,7 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
   | 8 | 보정 투영 | overview K / T가 있으면 닿는 반경·베이스 투영 이미지, 없으면 SKIP |
   | 9 | 체크포인트 | 정책 4개 파일 존재 + 로드(GPU가 있으면 GPU; 폼에서 `정책 로드까지 = no`면 파일만) |
 
-  결과: `outputs/connection_check/<YYYYmmdd_HHMMSS>/`에 다음이 저장됩니다. 가장 최근 폴더는 `outputs/connection_check/latest`(링크)와 `latest.txt`로 찾아요.
+  결과: `outputs/connection_check/`에 바로 저장됩니다(실행할 때마다 이전 결과를 지우고 덮어씀).
   - `summary.txt`: PASS / WARN / FAIL / SKIP 표
   - `summary.json`
   - `steps/NN_<단계>.log`
@@ -84,14 +84,21 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
 
   TUI 오른쪽에는 진행 중인 단계와 표가 나옵니다. 직접 실행: `python -m framework.real.conncheck`
   (`--port`, `--camera overview=/dev/video0`, `--no-policy-load`).
-- **단계별 실행** (인식 / 동작 / 정책 단계 / 전체): 실물 파이프라인을 한 단계씩 실행하며 어디서 안 되는지 찾습니다.
+- **단계별 실행** (인식 / 동작 / Policy Step / 전체): 실물 파이프라인을 한 단계씩 실행하며 어디서 안 되는지 찾습니다.
   - 옵션(항목끼리 공유):
     - `backend` omx / sim / fake
     - `dry-run`: yes면 모터에 아무것도 쓰지 않고 보낼 명령만 출력
     - `목표 색`
     - `앞 단계부터`: auto = omx는 지금 자세에서 그 단계만, sim / fake는 앞 단계부터 같이
     - `정책`: act / scripted
-  - 순서 예: 연결 확인 → 인식만 → 홈 이동 → 큐브 위로 → 잡기·들기 → 잡기 확인 → 그릇 위로 → 놓기.
+  - 순서 예: 연결 확인 → 홈 이동 → choose → Approach_to_obj → Pick → Check → Approach_to_bowl → Place.
+    - **choose**: 움직이지 않고 모든 색의 후보 큐브와 그릇을 마스킹해서 보여주고, 목표 색에서 집을 물체를 고릅니다.
+      - 같은 규칙: 도달 가능하고 그릇 밖인 큐브
+      - `choose_masked.png`: 고른 물체는 흰 테두리 + TARGET
+      - `choose_mask_only.png`
+      - 로그: 후보 표와 글자 지도 (`@` = 고른 물체)
+    - 이름 대응: Approach_to_obj = mv-to-cube, Pick = grasp(+들기·재시도), Check = verify, Approach_to_bowl = mv-to-bowl,
+      Place = place.
     각 단계는 인식 결과(목표 큐브·그릇)를 `outputs/stages/state.json`에 남기고, 다음 단계가 그것을 이어서 씁니다
     (omx에서는 팔이 앞 단계가 끝난 자리에서 시작). 끝날 때 "홈 자세로 돌아갈까요? [y/N]"에 `n`이면 그 자리에 머뭅니다.
   - 움직이는 항목(dry-run이 아닐 때): 확인 창에 `yes` → 프로그램이 첫 동작 전에 한 번 더 물어요(`i` → `y`).
