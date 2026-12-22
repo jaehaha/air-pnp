@@ -124,5 +124,44 @@ class TestTogether(unittest.TestCase):
         self.assertEqual(vdev.call_timeout(lambda: 3, 1.0), 3)
 
 
+class TestOpenFailure(unittest.TestCase):
+    def test_device_still_held_is_not_bandwidth(self):
+        """The individual check left a capture open: both opens fail -> '열 수 없음' + holders, no USB advice."""
+        held = {"/x/a", "/x/b"}
+
+        class Held(Cap):
+            def __init__(self, p):
+                super().__init__()
+                self.p = p
+
+            def isOpened(self):
+                return self.p not in held
+
+        calls = []
+
+        def opener(p, w, h, f):
+            calls.append(p)
+            return Held(p)
+        paths = {"overview": "/x/a", "wrist": "/x/b"}
+        r = vdev.open_together(paths, 5, opener=opener, timeout=3)
+        self.assertEqual(calls.count("/x/a"), 2)                     # retried once
+        self.assertFalse(r["overview"]["opened"])
+        ok, line = vdev.together_report(paths, r, 5, [])
+        self.assertFalse(ok)
+        self.assertIn(vdev.OPEN_NOTE, line)
+        self.assertNotIn("USB 컨트롤러", line)
+        held.clear()                                                 # released: both stream
+        r = vdev.open_together(paths, 5, opener=opener, timeout=3)
+        self.assertEqual(vdev.together_report(paths, r, 5, [])[0], True)
+
+    def test_index_and_self_holder(self):
+        self.assertEqual(vdev.src(0), 0)
+        self.assertEqual(vdev.src("2"), 2)
+        self.assertEqual(vdev.dev_path("2"), "/dev/video2")
+        self.assertEqual(vdev.src("/dev/v4l/by-path/x-video-index0"), "/dev/v4l/by-path/x-video-index0")
+        with tempfile.NamedTemporaryFile() as f:                    # this process holds it
+            self.assertIn("이 검사 프로세스 자신", vdev.holders_text(f.name))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -403,7 +403,10 @@ class OmxDev(Dev):
         return vdev.nodes()
 
     def together(self, cams, n, w, h, fourcc):
+        import gc
         from . import vdev
+        gc.collect()                                             # the snapshots' captures are released
+        time.sleep(0.5)
         return vdev.open_together(cams, n, w, h, fourcc, timeout=10.0)
 
     def snapshot(self, path, w, h, fourcc):
@@ -427,7 +430,9 @@ class OmxDev(Dev):
 
 def _cv2_snapshot(path, w, h, fourcc):
     import cv2
-    cap = cv2.VideoCapture(path, cv2.CAP_V4L2) if str(path).startswith("/dev/") else cv2.VideoCapture(path)
+    from .vdev import src
+    path = src(path)
+    cap = cv2.VideoCapture(path, cv2.CAP_V4L2) if isinstance(path, int) or path.startswith("/dev/") else cv2.VideoCapture(path)
     try:
         if not cap.isOpened():
             raise RuntimeError(f"열지 못했어요: {path} (다른 프로그램이 쓰는 중이거나 권한 없음)")
@@ -1086,8 +1091,8 @@ class Wizard:
             self.note("cameras", **{name: {"path": path, "why": x["stable_why"], **inf}})
         # both at once (the run opens both): one USB2 bus is often too little for two cameras
         both = {n: (upd.get(("cameras", n)) or self.get(("cameras", n)) or {}) for n in ("overview", "wrist")}
-        paths = {n: str(c.get("index_or_path")) for n, c in both.items() if c.get("index_or_path") is not None}
-        if len(paths) == 2 and len(set(paths.values())) == 2:
+        paths = {n: c.get("index_or_path") for n, c in both.items() if c.get("index_or_path") is not None}
+        if len(paths) == 2 and len({vdev.dev_path(v) for v in paths.values()}) == 2:
             c0 = both["overview"]
             N = 20
             print(f"[config] 두 카메라 동시 열기 + 각 {N}프레임 읽기…", flush=True)

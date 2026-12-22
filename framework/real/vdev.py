@@ -26,6 +26,7 @@ from collections import Counter
 VIDIOC_QUERYCAP = 0x80685600                       # _IOR('V', 0, struct v4l2_capability), 104 bytes
 CAP_VIDEO_CAPTURE, CAP_VIDEO_CAPTURE_MPLANE, CAP_DEVICE_CAPS = 0x1, 0x1000, 0x80000000
 META_NOTE = "메타데이터 노드, 영상 아님"
+OPEN_NOTE = "장치를 열 수 없음 (다른 프로세스 점유? fuser로 확인)"
 BANDWIDTH_NOTE = ("같은 USB 컨트롤러 대역폭 부족: 한 카메라를 다른 USB 컨트롤러 포트로 옮기세요 "
                   "(lsusb -t 로 Bus 확인)")
 
@@ -153,9 +154,33 @@ def call_timeout(fn, timeout: float, *a, **kw):
     return box.get("v")
 
 
+def src(p):
+    """configs/real.yaml index_or_path -> what cv2 / LeRobot take: an index (0, "0") stays an int."""
+    return int(p) if isinstance(p, int) or str(p).strip().isdigit() else str(p)
+
+
+def dev_path(p) -> str:
+    p = src(p)
+    return f"/dev/video{p}" if isinstance(p, int) else p
+
+
+def holders_text(p) -> str:
+    """Who has the camera open (/proc, this user's processes), like fuser."""
+    from ..procs import holders
+    d = os.path.realpath(dev_path(p))
+    hs = [f"PID {h['pid']} {h['cmd'][:60]}" for h in holders(d)]
+    try:
+        if any(os.path.realpath(os.path.join("/proc/self/fd", f)) == d for f in os.listdir("/proc/self/fd")):
+            hs.append(f"이 검사 프로세스 자신 (PID {os.getpid()}: 앞 검사가 아직 닫지 않음)")
+    except OSError:
+        pass
+    return "점유: " + "; ".join(hs) if hs else "점유자 안 보임 (다른 사용자 / docker 밖 프로세스일 수 있음: sudo fuser -v " + d + ")"
+
+
 def _cv2_open(path, w, h, fourcc):
     import cv2
-    cap = cv2.VideoCapture(path, cv2.CAP_V4L2) if str(path).startswith("/dev/") else cv2.VideoCapture(path)
+    path = src(path)
+    cap = cv2.VideoCapture(path, cv2.CAP_V4L2) if isinstance(path, int) or path.startswith("/dev/") else cv2.VideoCapture(path)
     if fourcc:
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
     if w and h:
@@ -168,20 +193,26 @@ def open_together(cams: dict, n: int = 20, w: int = 640, h: int = 480, fourcc: s
                   timeout: float = 10.0, opener=_cv2_open) -> dict:
     """Open every camera {name: path}, wait until all are open, then read n frames from each at the same time.
     -> {name: {"frames": k, "fps": f, "err": str | None}} (a read stuck past `timeout`: err = 시간 초과)."""
-    res = {k: {"frames": 0, "fps": 0.0, "err": None} for k in cams}
+    res = {k: {"frames": 0, "fps": 0.0, "err": None, "opened": False} for k in cams}
     caps, lock = {}, threading.Lock()
     opened = threading.Barrier(len(cams) + 1)
 
     def run(name, path):
         r = res[name]
-        try:
-            cap = opener(path, w, h, fourcc)
-            with lock:
-                caps[name] = cap
-            if not cap.isOpened():
+        for attempt in range(2):                          # a device just released may need a moment
+            try:
+                cap = opener(path, w, h, fourcc)
+                with lock:
+                    caps[name] = cap
+                if cap.isOpened():
+                    r["opened"], r["err"] = True, None
+                    break
                 r["err"] = "열지 못함"
-        except Exception as e:                           # noqa: BLE001
-            r["err"] = f"{type(e).__name__}: {e}"
+                cap.release()
+            except Exception as e:                       # noqa: BLE001
+                r["err"] = f"열지 못함 ({type(e).__name__}: {e})"
+            if attempt == 0:
+                time.sleep(1.0)
         try:
             opened.wait(timeout)
         except threading.BrokenBarrierError:
@@ -220,7 +251,7 @@ def together_report(cams: dict, res: dict, n: int, ns: list[dict]) -> tuple[bool
     """(ok, one line) for the simultaneous-open check, with the USB bus of each camera."""
     parts, buses = [], {}
     for k, p in cams.items():
-        x = find(p, ns)
+        x = find(dev_path(p), ns)
         bus = (x or {}).get("usb", {}).get("bus")
         buses[k] = bus
         r = res[k]
@@ -229,8 +260,14 @@ def together_report(cams: dict, res: dict, n: int, ns: list[dict]) -> tuple[bool
     ok = all(res[k]["frames"] == n and not res[k]["err"] for k in cams)
     same = len(set(buses.values())) == 1 and None not in buses.values() and len(buses) > 1
     line = "; ".join(parts)
-    if not ok:
+    closed = [k for k in cams if not res[k].get("opened", True)]
+    starved = [k for k in cams if res[k].get("opened", True) and res[k]["frames"] == 0 and k not in closed]
+    if closed:                                           # not a bandwidth problem: the device did not open
+        line += " → " + OPEN_NOTE + " — " + "; ".join(f"{k}: {holders_text(cams[k])}" for k in closed)
+    elif starved:                                        # opened but no frames while the other one streams
         line += " → " + BANDWIDTH_NOTE + (f" — 지금 둘 다 Bus {next(iter(buses.values()))}" if same else "")
+    elif not ok:
+        line += " → 프레임이 일부만 왔어요 (조명·노출 / USB 상태 확인)"
     elif same:
         line += f" (둘 다 Bus {next(iter(buses.values()))}: 지금은 됨, 해상도·fps를 올리면 모자랄 수 있어요)"
     return ok, line

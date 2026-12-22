@@ -537,7 +537,10 @@ class Check:
                 want = (c.get("width"), c.get("height"))
                 got = res["size"]
                 st = "PASS" if (None in want or tuple(want) == got) else "WARN"
-                fps_ok = res["fps"] >= 0.6 * float(c.get("fps") or 30)
+                fps_ok = res["fps"] >= 0.9 * float(c.get("fps") or 30)
+                if not fps_ok:
+                    res["via"] += ("; fps 미달: 어두우면 노출이 길어져 fps가 떨어져요 → 조명을 밝게 / auto exposure "
+                                   "(v4l2-ctl -c auto_exposure=…) 확인")
                 st = st if fps_ok else max(st, "WARN", key=RANK.get)
                 if "lerobot_err" in res:
                     st = "FAIL"
@@ -551,15 +554,18 @@ class Check:
                          if "lerobot_err" in res else ""))
 
         if len(good) >= 2:                                     # the run opens both: one USB2 bus is often too little
+            import gc
+            gc.collect()                                       # every capture of the checks above is released
+            time.sleep(0.5)
             N = 20
-            paths = {n: str(c.get("index_or_path")) for n, c in good.items()}
+            paths = {n: c.get("index_or_path") for n, c in good.items()}
             c0 = next(iter(good.values()))
             r = vdev.open_together(paths, N, int(c0.get("width") or 640), int(c0.get("height") or 480),
                                    c0.get("fourcc") or "", timeout=10.0)
             ok, line = vdev.together_report(paths, r, N, ns)
             s.row("동시 열기", "PASS" if ok else "FAIL", line)
 
-    def _camera(self, name, c, res):
+    def _camera(self, name, c, res):  # noqa: C901
         """LeRobot OpenCVCamera (what the run uses); if that fails, plain cv2.VideoCapture tells "device dead" from
         "LeRobot settings (size / fps / fourcc) not accepted"."""
         src = c.get("index_or_path")
@@ -570,7 +576,11 @@ class Check:
                 cam = OpenCVCamera(OpenCVCameraConfig(index_or_path=src, fps=c.get("fps", 30), width=c.get("width"),
                                                       height=c.get("height"),
                                                       **({"fourcc": c["fourcc"]} if c.get("fourcc") else {})))
-                cam.connect()
+                try:
+                    cam.connect()
+                except Exception:
+                    _release(cam)                              # LeRobot keeps the capture open when settings fail
+                    raise
                 try:
                     img = cam.read()
                     t0, n = time.time(), 0
@@ -579,7 +589,10 @@ class Check:
                         n += 1
                     fps = n / (time.time() - t0)
                 finally:
-                    cam.disconnect()
+                    try:
+                        cam.disconnect()
+                    except Exception:                      # noqa: BLE001
+                        _release(cam)
                 via = "LeRobot OpenCVCamera"
             except Exception as e:                               # noqa: BLE001
                 res["lerobot_err"] = f"{type(e).__name__}: {e}".replace("\n", " ")[:200]
@@ -684,6 +697,22 @@ class Check:
             finally:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
+
+
+def _release(cam):
+    """Close a LeRobot OpenCVCamera whatever state connect() left it in."""
+    try:
+        if getattr(cam, "thread", None) is not None:
+            cam._stop_read_thread()
+    except Exception:                                            # noqa: BLE001
+        pass
+    vc = getattr(cam, "videocapture", None)
+    if vc is not None:
+        try:
+            vc.release()
+        except Exception:                                        # noqa: BLE001
+            pass
+        cam.videocapture = None
 
 
 def _onoff(v):
