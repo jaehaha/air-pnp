@@ -407,6 +407,16 @@ def build(kind: str, o: dict, jobs=(), reserved=()) -> tuple[list[str], dict, di
         if str(o.get("policy_load", "yes")) == "no":
             cmd.append("--no-policy-load")
         return cmd, {}, {"OMP_NUM_THREADS": "2", "TORCH_HOME": str(ROOT / "checkpoints" / "torch_home")}
+    if kind == "config":                                   # framework.real.config_wizard (TUI '점검 › Config')
+        backend = o.get("backend", "omx")
+        if backend not in BACKENDS:
+            raise ValueError(f"backend: {backend}")
+        cmd = [PY, "-m", "framework.real.config_wizard", "--backend", backend, "--no-echo"]
+        if backend == "sim" and str(o.get("seed", "")).strip():
+            cmd += ["--seed", str(_int(o["seed"], "seed", 0))]
+        if backend == "fake":
+            cmd += ["--fake-frames", _path(o.get("frames", ""), "fake frames (.npz)")]
+        return cmd, {}, {"MUJOCO_GL": os.environ.get("MUJOCO_GL", "egl"), "OMP_NUM_THREADS": "2"}
     if kind == "stage":                                    # framework.real.stage (TUI only)
         st = o.get("stage")
         if st not in STAGES:

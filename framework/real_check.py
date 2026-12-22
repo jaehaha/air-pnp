@@ -170,8 +170,10 @@ def _board_points(board, square):
 def _find(gray, board):
     import cv2
     ok, c = cv2.findChessboardCorners(gray, board, None)
-    if ok:
-        c = cv2.cornerSubPix(gray, c, (11, 11), (-1, -1),
+    if ok:                                         # refine window < half a square (small / far boards)
+        sp = float(np.linalg.norm(np.diff(c.reshape(-1, 2), axis=0), axis=1)[: board[0] - 1].min())
+        win = int(max(2, min(11, sp * 0.4)))
+        c = cv2.cornerSubPix(gray, c, (win, win), (-1, -1),
                              (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3))
     return ok, c
 
@@ -187,23 +189,68 @@ def capture_board(rc, n: int, out: Path):
         hw.close(torque_off=True)
 
 
-def calib_intrinsics(folder: Path, board, square):
+def intrinsics_from_folder(folder: Path, board, square, log=print) -> dict:
+    """K + dist from the checkerboard frames in `folder` (*.png). Raises ValueError (fewer than 5 boards found)."""
     import cv2
     obj, img_pts, size = [], [], None
-    for f in sorted(folder.glob("*.png")):
+    for f in sorted(Path(folder).glob("*.png")):
         gray = cv2.cvtColor(cv2.imread(str(f)), cv2.COLOR_BGR2GRAY)
         size = gray.shape[::-1]
         ok, c = _find(gray, board)
-        print(f"{f.name}: {'코너 찾음' if ok else '못 찾음'}")
+        log(f"{f.name}: {'코너 찾음' if ok else '못 찾음'}")
         if ok:
             obj.append(_board_points(board, square))
             img_pts.append(c)
     if len(obj) < 5:
-        sys.exit("코너를 찾은 이미지가 5장 미만이에요")
+        raise ValueError(f"코너를 찾은 이미지가 5장 미만이에요 ({len(obj)}장)")
     err, K, dist, _, _ = cv2.calibrateCamera(obj, img_pts, size, None, None)
-    print(f"\n재투영 오차 {err:.3f} px ({len(obj)} 장). configs/real.yaml:\n  calibration:\n    overview:\n"
-          f"      size: [{size[0]}, {size[1]}]\n      K: [{K[0, 0]:.2f}, {K[1, 1]:.2f}, {K[0, 2]:.2f}, {K[1, 2]:.2f}]\n"
-          f"      dist: [{', '.join(f'{d:.5f}' for d in dist.ravel()[:5])}]")
+    return {"err": float(err), "n": len(obj), "size": [int(size[0]), int(size[1])],
+            "K": [round(float(K[0, 0]), 2), round(float(K[1, 1]), 2), round(float(K[0, 2]), 2), round(float(K[1, 2]), 2)],
+            "dist": [round(float(d), 5) for d in dist.ravel()[:5]]}
+
+
+def calib_intrinsics(folder: Path, board, square):
+    try:
+        r = intrinsics_from_folder(folder, board, square)
+    except ValueError as e:
+        sys.exit(str(e))
+    print(f"\n재투영 오차 {r['err']:.3f} px ({r['n']} 장). configs/real.yaml:\n  calibration:\n    overview:\n"
+          f"      size: [{r['size'][0]}, {r['size'][1]}]\n      K: [{', '.join(f'{v:.2f}' for v in r['K'])}]\n"
+          f"      dist: [{', '.join(f'{d:.5f}' for d in r['dist'])}]")
+
+
+def extrinsics_from_image(rgb, K, dist, board, square, origin, yaw_deg) -> dict:
+    """T_world_cam from one frame with the board flat on the table (see calib_extrinsics). K at the frame's size.
+    Returns {"err", "T" (4x4), "cam_pos", "vis" (RGB with corner 0 / the 0->1 direction marked)}; ValueError if the
+    corners are not found or PnP fails."""
+    import cv2
+    dist = np.asarray(dist, float)
+    ok, c = _find(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), board)
+    if not ok:
+        raise ValueError("체커보드 코너를 찾지 못했어요")
+    best = None
+    for flip in (1.0, -1.0):                       # board y axis left or right of x: pick the one with the camera above
+        obj_b = _board_points(board, square) * np.array([1, flip, 1], np.float32)
+        yaw = np.deg2rad(yaw_deg)
+        Rz = np.array([[np.cos(yaw), -np.sin(yaw), 0], [np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
+        obj_w = (obj_b @ Rz.T + np.array([origin[0], origin[1], 0.0])).astype(np.float32)
+        okp, rvec, tvec = cv2.solvePnP(obj_w, c, K, dist)
+        R, _ = cv2.Rodrigues(rvec)
+        cam_pos = -R.T @ tvec.ravel()
+        proj, _ = cv2.projectPoints(obj_w, rvec, tvec, K, dist)
+        err = float(np.linalg.norm(proj.reshape(-1, 2) - c.reshape(-1, 2), axis=1).mean())
+        if okp and cam_pos[2] > 0 and (best is None or err < best[0]):
+            best = (err, R, tvec.ravel(), cam_pos)
+    if best is None:
+        raise ValueError("PnP 실패 (카메라가 테이블 위로 안 나와요)")
+    err, R, t, cam_pos = best
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, t
+    vis = cv2.drawChessboardCorners(rgb.copy(), board, c, True)
+    c0, c1 = c.reshape(-1, 2)[0], c.reshape(-1, 2)[1]
+    cv2.circle(vis, tuple(int(v) for v in c0), 8, (255, 0, 0), 2)
+    cv2.arrowedLine(vis, tuple(int(v) for v in c0), tuple(int(v) for v in c0 + 3 * (c1 - c0)), (255, 0, 0), 2)
+    return {"err": err, "T": T, "cam_pos": cam_pos, "vis": vis}
 
 
 def calib_extrinsics(rc, board, square, origin, yaw_deg, out: Path, image=None):
@@ -222,37 +269,15 @@ def calib_extrinsics(rc, board, square, origin, yaw_deg, out: Path, image=None):
         finally:
             hw.close(torque_off=True)
     h, w = rgb.shape[:2]
-    K = rc.overview.K_at(w, h)
-    ok, c = _find(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), board)
-    if not ok:
-        sys.exit("체커보드 코너를 찾지 못했어요")
-    best = None
-    for flip in (1.0, -1.0):                       # board y axis left or right of x: pick the one with the camera above
-        obj_b = _board_points(board, square) * np.array([1, flip, 1], np.float32)
-        yaw = np.deg2rad(yaw_deg)
-        Rz = np.array([[np.cos(yaw), -np.sin(yaw), 0], [np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
-        obj_w = (obj_b @ Rz.T + np.array([origin[0], origin[1], 0.0])).astype(np.float32)
-        okp, rvec, tvec = cv2.solvePnP(obj_w, c, K, rc.overview.dist)
-        R, _ = cv2.Rodrigues(rvec)
-        cam_pos = -R.T @ tvec.ravel()
-        proj, _ = cv2.projectPoints(obj_w, rvec, tvec, K, rc.overview.dist)
-        err = float(np.linalg.norm(proj.reshape(-1, 2) - c.reshape(-1, 2), axis=1).mean())
-        if okp and cam_pos[2] > 0 and (best is None or err < best[0]):
-            best = (err, R, tvec.ravel(), cam_pos)
-    if best is None:
-        sys.exit("PnP 실패")
-    err, R, t, cam_pos = best
-    T = np.eye(4)
-    T[:3, :3], T[:3, 3] = R, t
-    print(f"재투영 오차 {err:.2f} px, 카메라 위치(world) {np.round(cam_pos, 3).tolist()} m. configs/real.yaml:\n"
+    try:
+        r = extrinsics_from_image(rgb, rc.overview.K_at(w, h), rc.overview.dist, board, square, origin, yaw_deg)
+    except ValueError as e:
+        sys.exit(str(e))
+    print(f"재투영 오차 {r['err']:.2f} px, 카메라 위치(world) {np.round(r['cam_pos'], 3).tolist()} m. configs/real.yaml:\n"
           f"  calibration:\n    overview:\n      T_world_cam:")
-    for row in T:
+    for row in r["T"]:
         print(f"        - [{', '.join(f'{v:.6f}' for v in row)}]")
-    vis = cv2.drawChessboardCorners(rgb.copy(), board, c, True)
-    c0, c1 = c.reshape(-1, 2)[0], c.reshape(-1, 2)[1]
-    cv2.circle(vis, tuple(int(v) for v in c0), 8, (255, 0, 0), 2)
-    cv2.arrowedLine(vis, tuple(int(v) for v in c0), tuple(int(v) for v in c0 + 3 * (c1 - c0)), (255, 0, 0), 2)
-    _save(out / "extrinsics_board.png", vis)
+    _save(out / "extrinsics_board.png", r["vis"])
     print("확인: 이미지의 파란 원 = 코너 0 (--board-origin 이 그 코너의 world x,y), 화살표 = 코너 0→1 방향 "
           "(--board-yaw = 그 방향의 world 각도). 카메라 위치가 실제와 다르면 두 값을 고쳐 다시 실행하세요.")
 

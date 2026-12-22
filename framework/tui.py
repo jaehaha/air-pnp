@@ -4,7 +4,8 @@
     Jetson: docker compose -f deploy/jetson/docker-compose.yml run --rm tui
 
 Left: jobs in groups, with state / PID / exit code:
-  점검        연결 확인 (framework.real.conncheck: every check in one read-only run, PASS/FAIL table)
+  점검        연결 확인 (framework.real.conncheck: every check in one read-only run, PASS/FAIL table),
+              Config (framework.real.config_wizard: fill configs/real.yaml item by item, Enter = next)
   인식        인식만 (framework.real.stage perceive)
   동작        홈 이동, 그리퍼 열기 / 닫기 (stages), 키보드 조종 (framework.real.teleop)
   Policy Step choose, Approach_to_obj, Pick, Check, Approach_to_bowl, Place (stages; options shared: backend,
@@ -55,6 +56,10 @@ TELEOP_INFO = ("키보드 조종: 토크를 켜고 키로 팔을 움직여요 (�
                "시작: Enter → 옵션 (빈칸 = configs/real.yaml 값) → 'yes' → 연결 확인 표 → 현재 자세 유지.",
                "조종: 실행 중에 Enter = 조종 키 켜기 (Esc 끄기). h = 홈 자세로 천천히.",
                "정지: Space = 그 자리 멈춤 (계속 실행) · s = 종료 (현재 자세 유지, 토크 유지).")
+CONFIG_INFO = ("Config: configs/real.yaml에서 비어 있는 값을 하나씩 채워요 (필수 먼저, 그다음 권장).",
+               "카메라 · 시리얼 포트 · 그리퍼 % · 잡기 전류 · overview 보정 · 관절 sign/offset · HSV",
+               "실행 중: Enter = 다음 / 확인, i = 번호·값·y/n 입력 (s = 그 항목 건너뛰기, w = 저장, q = 끝)",
+               "기본은 토크 끔. 그리퍼를 움직이는 단계만 'yes'를 묻고 Space = 즉시 정지. 저장 전 diff + .bak 백업")
 CHECK_INFO = ("연결 확인: Enter 한 번으로 환경·설정·시리얼·모터·캘리브레이션·카메라·인식·보정·체크포인트를",
               "차례로 전부 확인해요. 하나가 실패해도 끝까지 가요 (앞 단계가 필요한 단계는 SKIP).",
               "읽기만 해요: 토크·모터 값을 바꾸지 않아요. 결과: outputs/connection_check/ (매번 덮어씀)")
@@ -86,6 +91,7 @@ CONTROL_HINT = ("조종 키: q/a w/s e/d r/f t/g 관절 · ↑↓ x ←→ y u/j
                 "Space 정지 · +/- 속도 · ,/. 홈속도 · [/] 스텝 · P 저장 · Esc 끄기")
 HELP = ("↑/↓ 작업 선택        Enter 시작 (옵션 폼)     s 중지",
         "점검: 연결 확인 = 환경·설정·시리얼·모터·캘리브레이션·카메라·인식·보정·체크포인트 한 번에",
+        "      Config = real.yaml 값 채우기 (실행 중 Enter = 다음, i = 입력, Space = 그리퍼 정지)",
         "인식 / 동작 / Policy Step / 전체: 실물 파이프라인을 단계별로 (outputs/stages)",
         "  움직이는 항목은 'yes' 확인 후 시작 (dry-run=yes 면 모터에 아무것도 안 씀)",
         "i 명령 입력 (시뮬/실물: 빨강, r, q, 확인 질문엔 y/n)",
@@ -183,7 +189,7 @@ F_PREP = ("prep", "앞 단계부터 (auto)", ["auto", "yes", "no"], "auto")
 F_POLICY = ("policy", "정책", ["act", "scripted"], "act")
 F_SEED = ("seed", "seed (sim용, 빈칸=랜덤)", None, "")
 F_FRAMES = ("frames", "frames .npz (fake용)", None, "")
-ROBOT_KINDS = {"real", "real_run", "teleop", "stage", "conncheck", "check", "motor_check"}
+ROBOT_KINDS = {"real", "real_run", "teleop", "stage", "conncheck", "check", "motor_check", "config"}
 
 
 def make_items() -> list[Item]:
@@ -197,6 +203,7 @@ def make_items() -> list[Item]:
     return [
         Item("h_check", "점검", header=True),
         Item("conncheck", "연결 확인 (전부)", "conncheck", fields=[("policy_load", "정책 로드까지", ["yes", "no"], "yes")]),
+        Item("config", "Config", "config", fields=[F_BACKEND, F_SEED, F_FRAMES]),
         Item("h_perc", "인식", header=True),
         stage("perceive", "인식만", [F_BACKEND, F_COLOR, ("camera", "카메라", ["both", "overview", "wrist"], "both"),
                                    F_SEED, F_FRAMES]),
@@ -342,11 +349,11 @@ class TUI:
         it = self.items[self.sel]
         x, rw = lw + 1, w - lw - 1
         y = 1
-        info = {"real_run": REAL_INFO, "teleop": TELEOP_INFO, "conncheck": CHECK_INFO}.get(it.kind)
+        info = {"real_run": REAL_INFO, "teleop": TELEOP_INFO, "conncheck": CHECK_INFO, "config": CONFIG_INFO}.get(it.kind)
         if it.kind == "stage":
             info = (STAGE_INFO[it.fixed["stage"]],) + (STAGE_COMMON if it.fixed["stage"] not in ("perceive", "choose") else STAGE_COMMON[:1])
         if info and it.job.stats:                         # it ran: keep the room for its panel and log
-            info = () if it.kind == "conncheck" or it.fixed.get("stage") == "choose" else info[:1]
+            info = () if it.kind in ("conncheck", "config") or it.fixed.get("stage") == "choose" else info[:1]
         if info and not it.job.running:
             for k, line in enumerate(info):
                 for r in wrap(line, rw):
@@ -389,8 +396,9 @@ class TUI:
         return next(it.job for it in self.items if it.kind == "real_run")
 
     def live(self) -> list[Item]:
-        """Running jobs that drive the real pipeline (real run, stages): Space / s = SIGINT."""
-        return [it for it in self.items if it.kind in procs.INTERRUPT_FIRST and it.job.running]
+        """Running jobs that drive the real pipeline (real run, stages) or may drive the gripper (Config):
+        Space / s = SIGINT."""
+        return [it for it in self.items if (it.kind in procs.INTERRUPT_FIRST or it.kind == "config") and it.job.running]
 
     def asking(self) -> Item | None:
         """The item whose program waits for a y/n answer: the selected one first, else any running real job."""
@@ -406,7 +414,7 @@ class TUI:
     def question(self, it: Item) -> str:
         """The pending y/n question of a running sim / real job (its unterminated prompt), else ''."""
         j = it.job
-        if j is None or not j.running or it.kind not in ("real", "real_run", "stage"):
+        if j is None or not j.running or it.kind not in ("real", "real_run", "stage", "config"):
             return ""
         p = j.partial.rstrip()
         return p[-40:] if p.endswith(("[y/N]", "[Y/n]")) else ""
@@ -418,7 +426,9 @@ class TUI:
             return "Space/s: 비상 정지 (SIGINT)   i: 색/명령 입력 (빨강, r, q)"
         if it.kind == "stage" and it.job.running:
             return "Space/s: 비상 정지 (SIGINT → 자세 유지)   i: 확인 질문에 y/n"
-        if it.kind in ("stage", "conncheck") and not it.job.running and it.job.stats:
+        if it.kind == "config" and it.job.running:
+            return "Enter: 다음/확인   i: 번호·값·y/n 입력 (s 건너뛰기, w 저장, q 끝)   Space: 그리퍼 정지"
+        if it.kind in ("stage", "conncheck", "config") and not it.job.running and it.job.stats:
             d = it.job.stats.get("dir", "")
             return f"Enter: 다시 실행 (옵션 폼)   결과 폴더: {d}   w: 로그 저장"
         if it.kind == "teleop" and it.job.running:
@@ -450,6 +460,8 @@ class TUI:
             y = self.draw_conncheck(j, x, y, rw)
         if it.kind == "stage" and j.stats and j.stats.get("type") == "stage":
             y = self.draw_stage(j, x, y, rw)
+        if it.kind == "config" and j.stats and j.stats.get("type") == "config":
+            y = self.draw_config(j, x, y, rw)
         title_y = y
         y += 1
         ids, texts = self.log_rows(j, rw)
@@ -621,6 +633,24 @@ class TUI:
                  self.colors["ok"])
         return y + 1
 
+    CFG_COLOR = {"empty": "err", "fail": "err", "todo": "head", "set": "dim", "measured": "ok", "saved": "run",
+                 "skipped": "dim"}
+
+    def draw_config(self, j: Job, x, y, rw) -> int:
+        """Config: every item with its state / value, the current one marked, the pending (unsaved) count."""
+        s = j.stats
+        for r in s["items"]:
+            cur = s.get("cur") is not None and r["n"] - 1 == s["cur"]
+            line = (f"{'▶' if cur else ' '}{r['n']} {pad(r['title'], 17)} {pad(r['label'], 12)} {r['value']}")
+            attr = self.colors[self.CFG_COLOR.get(r["status"], "dim")] | (curses.A_BOLD if cur or r["req"] and
+                                                                         r["status"] == "empty" else 0)
+            self.put(y, x, line, rw, attr)
+            y += 1
+        pend = s.get("pending", 0)
+        self.put(y, x, (f"저장 안 한 값 {pend}개 (w = 미리보기 후 저장)" if pend else "저장 안 한 값 없음")
+                 + f"   결과: {s.get('dir', '')}", rw, self.colors["head"] if pend else self.colors["dim"])
+        return y + 1
+
     MAP_COLOR = {"r": ("err", 0), "o": ("head", 0), "y": ("head", 1), "g": ("run", 0), "b": ("blue", 1),
                  "p": ("mag", 0), "~": ("dim", 0), "@": ("dim", 2)}
 
@@ -789,6 +819,11 @@ class TUI:
                 self.say(f"■ {it.label} 정지: SIGINT → 현재 자세 유지. '홈 복귀?' 질문엔 i로 y/n (s 한 번 더 = 그대로 종료)")
                 self.anchor = None
             return
+        if it.kind == "config":                           # SIGINT: stops the gripper / leaves the item / ends
+            it.job.interrupt()
+            self.say("Config: SIGINT → 움직이던 그리퍼 정지·토크 끔 (목록에서 한 번 더 = 끝, 저장 안 한 값이 있으면 물어봄)")
+            self.anchor = None
+            return
         if it.kind == "teleop":                           # SIGINT now: holds the pose and exits
             it.job.interrupt()
             self.say("키보드 조종 종료: SIGINT → 현재 자세 유지")
@@ -863,12 +898,19 @@ class TUI:
                 i = (i + d) % len(self.items)
             self.sel, self.anchor = i, None
         elif k in ("\n", "\r", curses.KEY_ENTER):
-            self.open_form()
+            if it.kind == "config" and it.job.running:      # Enter = the wizard's Enter (next / confirm)
+                try:
+                    it.job.send("")
+                    self.anchor = None
+                except (RuntimeError, OSError) as e:
+                    self.say(f"✗ {e}")
+            else:
+                self.open_form()
         elif k == "s":
             self.stop(it)
         elif k == "i":
             ai = self.asking()
-            if it.kind in ("sim", "real", "real_run", "teleop", "stage") and it.job.running:
+            if it.kind in ("sim", "real", "real_run", "teleop", "stage", "config") and it.job.running:
                 self.mode, self.buf, self.target = "input", "", it
             elif ai is not None:                            # answer the question of another running real job
                 self.mode, self.buf, self.target = "input", "", ai
@@ -901,7 +943,7 @@ class TUI:
             self.mode = "main"
         elif k in ("\n", "\r", curses.KEY_ENTER):
             text, self.mode = self.buf.strip(), "main"
-            if text:
+            if text or it.kind == "config":
                 try:
                     it.job.send(text)
                     self.anchor = None

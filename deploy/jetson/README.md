@@ -42,7 +42,7 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
 ```
 
 - 화면: 왼쪽 작업 목록(그룹별), 오른쪽 로그(+ 표·패널), 아래 입력줄.
-  - **점검**: 연결 확인 (전부)
+  - **점검**: 연결 확인 (전부) · Config
   - **인식**: 인식만
   - **동작**: 홈 이동 · 그리퍼 열기 · 그리퍼 닫기 · 키보드 조종
   - **Policy Step**: choose · Approach_to_obj · Pick · Check · Approach_to_bowl · Place
@@ -84,6 +84,40 @@ docker compose -f deploy/jetson/docker-compose.yml run --rm tui
 
   TUI 오른쪽에는 진행 중인 단계와 표가 나옵니다. 직접 실행: `python -m framework.real.conncheck`
   (`--port`, `--camera overview=/dev/video0`, `--no-policy-load`).
+- **Config** (`configs/real.yaml` 값 채우기, 연결 확인 2단계 '설정'이 FAIL일 때):
+  - 실행하면 오른쪽에 채울 값 목록이 나옵니다. 필수 값이 먼저 나오고 그다음 권장 값이 나옵니다. 상태는 비어 있음 / 설정됨 / 이번에 측정함 / 저장함 / 건너뜀 중 하나로 표시돼요.
+  - 조작
+    - `Enter`: 다음 빈 항목으로 들어가거나, 항목 안에서 "다음"으로 넘어갑니다.
+    - `i`: 번호, 값, y/n을 입력합니다. 이 입력줄에서 `s` = 그 항목 건너뛰기, `d` = 미리보기, `w` = 저장, `c` = 연결 확인, `q` = 끝.
+  - 항목:
+
+    | # | 항목 | real.yaml 키 | 방법 |
+    |---|---|---|---|
+    | 1 | 카메라 지정 | `cameras.overview / wrist` | `/dev/v4l/by-id` 카메라마다 스냅샷 PNG를 찍고(`outputs/config_wizard/snapshots/`) 번호로 고릅니다. 해상도와 MJPG도 정합니다. by-id 경로로 저장돼요 |
+    | 2 | 시리얼 포트 | `hardware.port` | `/dev/serial/by-id` 경로로 바꿉니다(USB를 다시 꽂아도 같은 이름) |
+    | 3 | 그리퍼 열림/닫힘 % | `joints.gripper_open_pct / closed_pct` | A(기본): 토크를 끄고 손으로 끝까지 열고 Enter, 끝까지 닫고 Enter. B: 그리퍼만 토크를 켜고(전류 제한) 천천히 양 끝까지 움직여 잽니다(`yes` 확인 필요) |
+    | 4 | 잡기 전류 | `grasp.current_min_mA` | 그리퍼만 토크를 켜서 빈손으로 닫고, 큐브를 쥐고 닫습니다. 두 전류의 가운데 값을 제안해요(`yes` 확인 필요) |
+    | 5 | overview 보정 | `calibration.overview.size / K / dist / T_world_cam` | 체커보드를 N장 찍고(2초 간격) 내부 보정을 합니다. 보드를 테이블에 평평하게 두고 코너 0의 world x,y와 yaw를 입력하면 외부 보정을 합니다. 끝나면 재투영 오차, 카메라 위치, `projection.png`가 나와요 |
+    | 6 | 관절 sign/offset | `joints.sign / offset` | 팔 토크를 끕니다(먼저 물어봐요. 팔을 받치세요). 관절마다 시뮬의 + 방향(글로 설명)으로 손으로 돌려 sign을 정하고, 팔을 시뮬 홈 자세로 맞추면 offset을 계산해요 |
+    | 7 | HSV | `env.perception` | live_mask를 웹으로 띄웁니다(`ssh -L` 안내가 나와요). 'save yaml'로 만든 `outputs/live_mask/hsv.yaml`을 병합해요 |
+
+  - 저장(`w`)
+    1. diff 미리보기가 나옵니다.
+    2. `y`로 확인합니다.
+    3. `configs/real.yaml.bak.<시각>`으로 백업합니다.
+    4. 바뀐 키의 줄만 고칩니다(주석과 순서 유지).
+    5. 연결 확인을 다시 할지 물어봐요.
+  - 안전
+    - 기본은 토크 끔입니다. 움직이는 것은 그리퍼뿐이고, 움직이기 전에 `yes`를 물어요.
+    - `Space` = 즉시 정지: 그리퍼가 그 자리에 멈추고 토크가 꺼집니다.
+    - 끝낼 때 그리퍼 토크를 끄고, 다른 관절은 건드리지 않아요.
+  - 결과: `outputs/config_wizard/`에 실행마다 덮어씁니다.
+    - `log.txt`
+    - `measurements.json`
+    - `diff.txt`
+    - `snapshots/`, `board/`
+    - `extrinsics_board.png`, `projection.png`
+  - 직접 실행: `python -m framework.real.config_wizard`. 장치 없이 흐름만 보려면 `--backend sim`을 쓰세요(숨은 보정값이 있는 에뮬레이션).
 - **단계별 실행** (인식 / 동작 / Policy Step / 전체): 실물 파이프라인을 한 단계씩 실행하며 어디서 안 되는지 찾습니다.
   - 옵션(항목끼리 공유):
     - `backend` omx / sim / fake
