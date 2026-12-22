@@ -460,7 +460,7 @@ class TUI:
                 top, self.anchor = last_top, None         # reached the bottom: follow again
         self._view = (ids, n, top)
         pos = f"{top + 1}–{min(top + n, len(ids))}/{len(ids)}" if ids else "0/0"
-        title = f"─ 로그 {pos} " + ("↑스크롤 중 (End: 최신) " if self.anchor is not None else "")
+        title = f"─ 로그 {pos} "
         self.put(title_y, x, title + "─" * rw, rw, self.colors["head"] if self.anchor is not None else self.colors["dim"])
         for r in texts[top:top + n]:
             attr = self.colors["err"] if re.search(r"Error|Traceback|오류|실패|✗", r) else (
